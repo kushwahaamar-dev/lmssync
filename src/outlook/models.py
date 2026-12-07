@@ -1,17 +1,34 @@
-"""
-Microsoft Graph / Outlook Tasks data models.
-
-These models represent Outlook Tasks and Task Lists.
-"""
+"""Microsoft Graph / Outlook Tasks data models."""
 
 from dataclasses import dataclass, field
-from datetime import datetime, date
-from typing import Optional
+from datetime import date, datetime
 from enum import Enum
+from typing import Optional
+
+from ..canvas.models import normalize_due_date, parse_iso_datetime
+
+
+class GraphAPIError(Exception):
+    """Raised when Microsoft Graph API returns an error."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: Optional[int] = None,
+        error_code: Optional[str] = None,
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+
+
+class AuthenticationError(GraphAPIError):
+    """Raised when authentication fails."""
 
 
 class TaskStatus(Enum):
     """Outlook task status values."""
+
     NOT_STARTED = "notStarted"
     IN_PROGRESS = "inProgress"
     COMPLETED = "completed"
@@ -21,30 +38,43 @@ class TaskStatus(Enum):
 
 class TaskImportance(Enum):
     """Outlook task importance levels."""
+
     LOW = "low"
     NORMAL = "normal"
     HIGH = "high"
 
 
+def build_update_payload(updates: dict) -> dict:
+    """Build minimal Microsoft Graph PATCH payload for changed task fields."""
+    payload: dict = {}
+    if "title" in updates:
+        payload["title"] = updates["title"]
+    if "status" in updates:
+        status = updates["status"]
+        payload["status"] = status.value if isinstance(status, TaskStatus) else status
+    if "due_date" in updates:
+        due = updates["due_date"]
+        payload["dueDateTime"] = (
+            {"dateTime": f"{due.isoformat()}T00:00:00", "timeZone": "UTC"}
+            if due
+            else None
+        )
+    if "body_content" in updates:
+        payload["body"] = {"content": updates["body_content"], "contentType": "text"}
+    return payload
+
+
 @dataclass(frozen=True)
 class TaskList:
-    """
-    Represents an Outlook Task List.
-    
-    Attributes:
-        id: Microsoft Graph ID for the task list
-        display_name: Name of the task list
-        is_owner: Whether current user owns this list
-        is_shared: Whether this list is shared
-    """
+    """Represents an Outlook Task List."""
+
     id: str
     display_name: str
     is_owner: bool = True
     is_shared: bool = False
-    
+
     @classmethod
     def from_api_response(cls, data: dict) -> "TaskList":
-        """Create TaskList from Microsoft Graph API response."""
         return cls(
             id=data["id"],
             display_name=data.get("displayName", ""),
@@ -55,18 +85,8 @@ class TaskList:
 
 @dataclass
 class OutlookTask:
-    """
-    Represents an Outlook Task (Microsoft To Do).
-    
-    Attributes:
-        id: Microsoft Graph ID (None for new tasks)
-        title: Task title
-        body_content: Task body/notes (plain text or HTML)
-        due_date: Due date (date only, no time)
-        status: Task completion status
-        importance: Task importance level
-        categories: List of category names
-    """
+    """Represents an Outlook Task (Microsoft To Do)."""
+
     title: str
     body_content: str = ""
     due_date: Optional[date] = None
@@ -77,112 +97,52 @@ class OutlookTask:
     created_datetime: Optional[datetime] = None
     last_modified_datetime: Optional[datetime] = None
     completed_datetime: Optional[datetime] = None
-    
+
     @property
     def is_completed(self) -> bool:
-        """Check if task is marked as completed."""
         return self.status == TaskStatus.COMPLETED
-    
+
     def to_api_payload(self) -> dict:
-        """
-        Convert to Microsoft Graph API payload for create/update.
-        
-        Returns:
-            Dictionary suitable for JSON serialization
-        """
-        payload = {
+        payload: dict = {
             "title": self.title,
             "status": self.status.value,
             "importance": self.importance.value,
         }
-        
         if self.body_content:
-            payload["body"] = {
-                "content": self.body_content,
-                "contentType": "text",
-            }
-        
+            payload["body"] = {"content": self.body_content, "contentType": "text"}
         if self.due_date:
             payload["dueDateTime"] = {
                 "dateTime": f"{self.due_date.isoformat()}T00:00:00",
                 "timeZone": "UTC",
             }
-        
         if self.categories:
             payload["categories"] = self.categories
-        
         return payload
-    
+
     def to_update_payload(self, changes_only: dict) -> dict:
-        """
-        Create minimal update payload with only changed fields.
-        
-        Args:
-            changes_only: Dictionary of field names to new values
-            
-        Returns:
-            Minimal API payload for PATCH request
-        """
-        payload = {}
-        
-        if "title" in changes_only:
-            payload["title"] = changes_only["title"]
-        
-        if "status" in changes_only:
-            payload["status"] = changes_only["status"].value
-        
-        if "due_date" in changes_only:
-            due = changes_only["due_date"]
-            if due:
-                payload["dueDateTime"] = {
-                    "dateTime": f"{due.isoformat()}T00:00:00",
-                    "timeZone": "UTC",
-                }
-            else:
-                payload["dueDateTime"] = None
-        
-        if "body_content" in changes_only:
-            payload["body"] = {
-                "content": changes_only["body_content"],
-                "contentType": "text",
-            }
-        
-        return payload
-    
+        return build_update_payload(changes_only)
+
     @classmethod
     def from_api_response(cls, data: dict) -> "OutlookTask":
-        """Create OutlookTask from Microsoft Graph API response."""
         due_date = None
-        if data.get("dueDateTime") and data["dueDateTime"].get("dateTime"):
-            due_str = data["dueDateTime"]["dateTime"]
-            # Handle both date and datetime formats
-            if "T" in due_str:
-                due_date = datetime.fromisoformat(due_str.replace("Z", "+00:00")).date()
-            else:
-                due_date = date.fromisoformat(due_str)
-        
-        created = None
-        if data.get("createdDateTime"):
-            created = datetime.fromisoformat(
-                data["createdDateTime"].replace("Z", "+00:00")
+        due_info = data.get("dueDateTime")
+        if due_info and due_info.get("dateTime"):
+            due_str = due_info["dateTime"]
+            due_date = (
+                normalize_due_date(parse_iso_datetime(due_str))
+                if "T" in due_str
+                else date.fromisoformat(due_str)
             )
-        
-        modified = None
-        if data.get("lastModifiedDateTime"):
-            modified = datetime.fromisoformat(
-                data["lastModifiedDateTime"].replace("Z", "+00:00")
-            )
-        
-        completed = None
-        if data.get("completedDateTime") and data["completedDateTime"].get("dateTime"):
-            completed = datetime.fromisoformat(
-                data["completedDateTime"]["dateTime"].replace("Z", "+00:00")
-            )
-        
-        body_content = ""
-        if data.get("body") and data["body"].get("content"):
-            body_content = data["body"]["content"]
-        
+
+        completed_info = data.get("completedDateTime")
+        completed = (
+            parse_iso_datetime(completed_info.get("dateTime"))
+            if completed_info
+            else None
+        )
+        body = data.get("body")
+        body_content = body.get("content", "") if body else ""
+
         return cls(
             id=data["id"],
             title=data.get("title", ""),
@@ -191,25 +151,21 @@ class OutlookTask:
             status=TaskStatus(data.get("status", "notStarted")),
             importance=TaskImportance(data.get("importance", "normal")),
             categories=data.get("categories", []),
-            created_datetime=created,
-            last_modified_datetime=modified,
+            created_datetime=parse_iso_datetime(data.get("createdDateTime")),
+            last_modified_datetime=parse_iso_datetime(data.get("lastModifiedDateTime")),
             completed_datetime=completed,
         )
 
 
 @dataclass
 class CanvasTaskMetadata:
-    """
-    Metadata embedded in task body to identify Canvas source.
-    
-    This is stored in the task notes/body to link back to Canvas.
-    """
+    """Metadata embedded in task body to identify Canvas source."""
+
     canvas_course_id: int
     canvas_assignment_id: int
     canvas_url: str
-    
+
     def to_body_content(self) -> str:
-        """Generate body content string with metadata."""
         return (
             f"Canvas Assignment\n"
             f"================\n"
@@ -220,31 +176,22 @@ class CanvasTaskMetadata:
             f"---\n"
             f"Synced from Canvas LMS"
         )
-    
+
     @classmethod
     def from_body_content(cls, content: str) -> Optional["CanvasTaskMetadata"]:
-        """
-        Parse metadata from task body content.
-        
-        Returns None if metadata cannot be parsed.
-        """
         try:
-            lines = content.strip().split("\n")
             course_id = None
             assignment_id = None
             url = ""
-            
-            for line in lines:
+            for line in content.strip().split("\n"):
                 if line.startswith("Course ID:"):
                     course_id = int(line.split(":", 1)[1].strip())
                 elif line.startswith("Assignment ID:"):
                     assignment_id = int(line.split(":", 1)[1].strip())
                 elif line.startswith("URL:"):
                     url = line.split(":", 1)[1].strip()
-                    # Handle URLs that have : in them
-                    if "://" not in url:
+                    if url and "://" not in url:
                         url = "https:" + url
-            
             if course_id and assignment_id:
                 return cls(
                     canvas_course_id=course_id,
@@ -252,6 +199,5 @@ class CanvasTaskMetadata:
                     canvas_url=url,
                 )
             return None
-            
         except (ValueError, IndexError):
             return None

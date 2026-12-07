@@ -1,38 +1,57 @@
-"""
-Canvas LMS data models.
-
-These models represent the core entities fetched from Canvas API.
-All IDs are integers from Canvas and form the primary identity.
-"""
+"""Canvas LMS data models. All IDs are positive integers forming primary identity."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timezone
 from typing import Optional
+
+
+class CanvasAPIError(Exception):
+    """Raised when Canvas API returns an error."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: Optional[int] = None,
+        response: Optional[dict] = None,
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.response = response
+
+
+def parse_iso_datetime(value: Optional[str]) -> Optional[datetime]:
+    """Parse an ISO-8601 datetime string (handling trailing 'Z')."""
+    if not value:
+        return None
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    return datetime.fromisoformat(value)
+
+
+def normalize_due_date(due_at: Optional[datetime]) -> Optional[date]:
+    """Convert a due_at datetime to a canonical UTC calendar date."""
+    if due_at is None:
+        return None
+    if due_at.tzinfo is not None:
+        return due_at.astimezone(timezone.utc).date()
+    return due_at.date()
 
 
 @dataclass(frozen=True)
 class Course:
-    """
-    Represents a Canvas course.
-    
-    Attributes:
-        id: Unique Canvas course ID
-        name: Course display name
-        code: Course code (e.g., "CS101")
-        enrollment_state: Current enrollment state (active, invited, etc.)
-    """
+    """Represents a Canvas course."""
+
     id: int
     name: str
     code: str
     enrollment_state: str
-    
+
     def __post_init__(self):
-        if not isinstance(self.id, int) or self.id <= 0:
+        if not isinstance(self.id, int) or isinstance(self.id, bool) or self.id <= 0:
             raise ValueError(f"Course ID must be a positive integer, got {self.id}")
-    
+
     @classmethod
     def from_api_response(cls, data: dict) -> "Course":
-        """Create Course from Canvas API response."""
         return cls(
             id=int(data["id"]),
             name=data.get("name", "Unknown Course"),
@@ -43,47 +62,25 @@ class Course:
 
 @dataclass(frozen=True)
 class Submission:
-    """
-    Represents a user's submission for an assignment.
-    
-    Attributes:
-        assignment_id: The assignment this submission is for
-        submitted_at: Timestamp when submitted, None if not submitted
-        workflow_state: State of submission (submitted, unsubmitted, graded, etc.)
-        score: Grade score if graded
-        grade: Grade string if graded
-    """
+    """Represents a user's submission for an assignment."""
+
     assignment_id: int
     submitted_at: Optional[datetime]
     workflow_state: str
     score: Optional[float] = None
     grade: Optional[str] = None
-    
+
+    _SUBMITTED_STATES = frozenset(("submitted", "graded", "pending_review"))
+
     @property
     def is_submitted(self) -> bool:
-        """
-        Check if assignment has been submitted.
-        
-        An assignment is considered submitted if:
-        - submitted_at is not None, OR
-        - workflow_state indicates submission (submitted, graded, pending_review)
-        """
-        if self.submitted_at is not None:
-            return True
-        return self.workflow_state in ("submitted", "graded", "pending_review")
-    
+        return self.submitted_at is not None or self.workflow_state in self._SUBMITTED_STATES
+
     @classmethod
     def from_api_response(cls, data: dict) -> "Submission":
-        """Create Submission from Canvas API response."""
-        submitted_at = None
-        if data.get("submitted_at"):
-            submitted_at = datetime.fromisoformat(
-                data["submitted_at"].replace("Z", "+00:00")
-            )
-        
         return cls(
             assignment_id=int(data["assignment_id"]),
-            submitted_at=submitted_at,
+            submitted_at=parse_iso_datetime(data.get("submitted_at")),
             workflow_state=data.get("workflow_state", "unsubmitted"),
             score=data.get("score"),
             grade=data.get("grade"),
@@ -92,24 +89,8 @@ class Submission:
 
 @dataclass(frozen=True)
 class Assignment:
-    """
-    Represents a Canvas assignment.
-    
-    The unique identity is (course_id, id).
-    Never rely on name alone for identity.
-    
-    Attributes:
-        id: Unique assignment ID within Canvas
-        course_id: The course this assignment belongs to
-        course_name: Name of the course (for display)
-        name: Assignment name/title
-        description: Assignment description (HTML)
-        due_at: Due date/time, None if no due date
-        html_url: URL to view assignment in Canvas
-        points_possible: Maximum points for assignment
-        submission: User's submission status, None if not fetched
-        published: Whether assignment is published
-    """
+    """Represents a Canvas assignment. Unique identity is (course_id, id)."""
+
     id: int
     course_id: int
     course_name: str
@@ -120,52 +101,44 @@ class Assignment:
     points_possible: Optional[float]
     submission: Optional[Submission] = None
     published: bool = True
-    
+
     def __post_init__(self):
-        if not isinstance(self.id, int) or self.id <= 0:
+        if not isinstance(self.id, int) or isinstance(self.id, bool) or self.id <= 0:
             raise ValueError(f"Assignment ID must be a positive integer, got {self.id}")
-        if not isinstance(self.course_id, int) or self.course_id <= 0:
+        if not isinstance(self.course_id, int) or isinstance(self.course_id, bool) or self.course_id <= 0:
             raise ValueError(f"Course ID must be a positive integer, got {self.course_id}")
-    
+
     @property
     def unique_key(self) -> tuple[int, int]:
-        """Return the unique identifier for this assignment."""
         return (self.course_id, self.id)
-    
+
     @property
     def display_title(self) -> str:
-        """Return formatted title for Outlook task."""
         return f"[{self.course_name}] {self.name}"
-    
+
     @property
     def is_submitted(self) -> bool:
-        """Check if this assignment has been submitted."""
-        if self.submission is None:
-            return False
-        return self.submission.is_submitted
-    
+        return self.submission is not None and self.submission.is_submitted
+
+    @property
+    def normalized_due_date(self) -> Optional[date]:
+        return normalize_due_date(self.due_at)
+
     @classmethod
     def from_api_response(
-        cls, 
-        data: dict, 
-        course_id: int, 
+        cls,
+        data: dict,
+        course_id: int,
         course_name: str,
-        submission: Optional[Submission] = None
+        submission: Optional[Submission] = None,
     ) -> "Assignment":
-        """Create Assignment from Canvas API response."""
-        due_at = None
-        if data.get("due_at"):
-            due_at = datetime.fromisoformat(
-                data["due_at"].replace("Z", "+00:00")
-            )
-        
         return cls(
             id=int(data["id"]),
             course_id=course_id,
             course_name=course_name,
             name=data.get("name", "Untitled Assignment"),
             description=data.get("description"),
-            due_at=due_at,
+            due_at=parse_iso_datetime(data.get("due_at")),
             html_url=data.get("html_url", ""),
             points_possible=data.get("points_possible"),
             submission=submission,

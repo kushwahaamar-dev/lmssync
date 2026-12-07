@@ -1,6 +1,12 @@
 """Canvas LMS API client module."""
 
-from .client import CanvasClient
-from .models import Course, Assignment, Submission
+from .models import Assignment, CanvasAPIError, Course, Submission
 
-__all__ = ["CanvasClient", "Course", "Assignment", "Submission"]
+__all__ = ["CanvasClient", "CanvasAPIError", "Course", "Assignment", "Submission"]
+
+
+def __getattr__(name: str):
+    if name == "CanvasClient":
+        from .client import CanvasClient
+        return CanvasClient
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
