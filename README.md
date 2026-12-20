@@ -412,6 +412,16 @@ The modular design allows easy extension:
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Common issues, debugging, and solutions |
 | [API Reference](docs/API_REFERENCE.md) | Configuration variables and CLI options |
 
+## Running the checks
+
+```bash
+pip install -r requirements-dev.txt
+PYTHONPATH=. python -m pytest tests
+python verify/invariants.py
+```
+
+`verify/invariants.py` uses the Z3 solver to check the core logic.
+
 ## License
 
 MIT License - See LICENSE file for details.
