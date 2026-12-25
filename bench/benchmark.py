@@ -21,7 +21,6 @@ import time
 import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -64,7 +63,7 @@ def _ensure_optional_stubs() -> None:
 _ensure_optional_stubs()
 
 from src.canvas.models import Assignment, Submission  # noqa: E402
-from src.outlook.models import OutlookTask, TaskList, TaskStatus  # noqa: E402
+from src.outlook.models import OutlookTask, TaskList  # noqa: E402
 from src.storage.models import SyncState  # noqa: E402
 from src.storage.state_store import StateStore  # noqa: E402
 from src.sync.diff import compute_diff  # noqa: E402
@@ -176,8 +175,7 @@ def bench_sync_lifecycle(n: int = 300, runs: int = 7) -> dict[str, list[float]]:
             assert stats3.archived == n - int(n * 0.8) and stats3.errors == 0
             timings["update_and_archive"].append((t1 - t0) * 1000.0)
 
-            if hasattr(store, "close"):
-                store.close()
+            store.close()
 
     return timings
 
