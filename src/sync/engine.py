@@ -280,9 +280,10 @@ class SyncEngine:
                 outcomes = list(batch_create(self._task_list_id, tasks))
             except GraphAPIError as e:
                 if getattr(e, "status_code", None) in (401, 403):
-                    for a in chunk:
+                    # Auth failure: fail fast, nothing was created, no point sending more batches.
+                    for a in new_assignments[start:]:
                         failed[a.unique_key] = e
-                    continue
+                    break
                 outcomes = [e] * len(chunk)
                 whole_request_failed = True
 

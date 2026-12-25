@@ -343,13 +343,29 @@ def test_batch_unsupported_falls_back_to_single_creates(canvas, tmp_path):
     assert graph.batch_requests == 1  # gave up on batching after the first rejection
 
 
-def test_forbidden_batch_degrades_to_single_creates_without_duplicates(canvas, tmp_path):
-    # GraphAPIError.status_code is None for HTTP errors raised by _make_request (pre-existing),
-    # so a whole-request 403 is treated as "outcome unknown": read back, then create singly.
-    graph = GraphStub(latency=0, fail_batches=[403])
+@pytest.mark.parametrize("status", [401, 403])
+def test_auth_failure_on_a_batch_fails_fast_without_creating(canvas, tmp_path, status):
+    graph = GraphStub(latency=0)
+    outlook = make_outlook(graph)
+    sent = {"n": 0}
+
+    def rejected(list_id, tasks):
+        sent["n"] += 1
+        raise GraphAPIError("auth", status_code=status)
+
+    outlook.create_tasks_batch = rejected
+    with CanvasClient(canvas.url, "tok") as c:
+        stats = SyncEngine(c, outlook, StateStore(tmp_path / "s.db"), retry_delay=0).sync()
+    assert stats.errors == 48 and stats.created == 0
+    assert sent["n"] == 1 and len(graph.tasks) == 0  # no further batches, no single creates
+
+
+@pytest.mark.parametrize("status", [404, 405, 501])
+def test_batch_endpoint_missing_degrades_to_single_creates(canvas, tmp_path, status):
+    graph = GraphStub(latency=0, fail_batches=[status])
     stats, _ = run_sync(canvas, graph, tmp_path / "s.db")
     assert stats.created == 48 and stats.errors == 0
-    assert len(graph.tasks) == 48 and titles_unique(graph)
+    assert len(graph.tasks) == 48 and titles_unique(graph) and graph.batch_requests == 1
 
 
 def test_item_headers_are_case_insensitive_and_content_type_is_sent(tmp_path):
