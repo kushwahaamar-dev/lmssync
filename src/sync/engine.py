@@ -105,6 +105,9 @@ class SyncEngine:
         states_by_key = self.state_store.get_all_map(include_archived=True)
         pending_saves: list[SyncState] = []
         current_keys: set[tuple[int, int]] = set()
+        batch_created, batch_failed = self._create_new_tasks_in_batches(
+            assignments, states_by_key
+        )
 
         def flush_saves() -> None:
             if pending_saves:
@@ -117,6 +120,22 @@ class SyncEngine:
             for assignment in assignments:
                 key = assignment.unique_key
                 current_keys.add(key)
+                if key in batch_created:
+                    batch_created.discard(key)
+                    stats.created += 1
+                    continue
+                if key in batch_failed:
+                    error = batch_failed.pop(key)
+                    logger.error(f"Error processing assignment {key}: {error}")
+                    stats.errors += 1
+                    self._errors.append(
+                        SyncError(
+                            assignment_key=key,
+                            error_type=type(error).__name__,
+                            message=str(error),
+                        )
+                    )
+                    continue
                 try:
                     result, new_state = self._process_assignment(
                         assignment,
@@ -176,32 +195,136 @@ class SyncEngine:
             new_state = self._update_task(assignment, diff, state, save=not defer_save)
         return diff, new_state
 
-    def _create_task(self, assignment: Assignment, *, save: bool = True) -> SyncState:
+    def _build_task(self, assignment: Assignment) -> OutlookTask:
         metadata = CanvasTaskMetadata(
             canvas_course_id=assignment.course_id,
             canvas_assignment_id=assignment.id,
             canvas_url=assignment.html_url,
         )
-        due_date = assignment.normalized_due_date
-        task = OutlookTask(
+        return OutlookTask(
             title=assignment.display_title,
             body_content=metadata.to_body_content(),
-            due_date=due_date,
+            due_date=assignment.normalized_due_date,
             status=TaskStatus.COMPLETED if assignment.is_submitted else TaskStatus.NOT_STARTED,
         )
-        created_task = self._retry_operation(
-            lambda: self.outlook.create_task(self._task_list_id, task),
-            f"create task {assignment.display_title}",
-        )
-        new_state = SyncState(
+
+    def _new_state(self, assignment: Assignment, task_id: str) -> SyncState:
+        due_date = assignment.normalized_due_date
+        return SyncState(
             canvas_course_id=assignment.course_id,
             canvas_assignment_id=assignment.id,
-            outlook_task_id=created_task.id,
+            outlook_task_id=task_id,
             last_seen_submission_state="submitted" if assignment.is_submitted else "not_submitted",
             last_seen_due_date=due_date.isoformat() if due_date else None,
             last_seen_title=assignment.display_title,
             is_archived=False,
         )
+
+    def _create_new_tasks_in_batches(
+        self,
+        assignments: list[Assignment],
+        states_by_key: dict[tuple[int, int], SyncState],
+    ) -> tuple[set[tuple[int, int]], dict[tuple[int, int], Exception]]:
+        """Create every brand-new task through Graph $batch before the main loop.
+
+        State is saved after each batch of up to BATCH_LIMIT tasks, so a crash can
+        orphan at most one batch. When the outcome of a batch is unknown (the
+        connection dropped, or an item came back 5xx), the list is read back and
+        tasks that already exist are adopted instead of created a second time.
+        Returns the keys created here and the keys that failed for good; the main
+        loop counts them and skips them.
+        """
+        created: set[tuple[int, int]] = set()
+        failed: dict[tuple[int, int], Exception] = {}
+        batch_create = getattr(self.outlook, "create_tasks_batch", None)
+        if batch_create is None or self.dry_run:
+            return created, failed
+
+        new_assignments: list[Assignment] = []
+        seen: set[tuple[int, int]] = set()
+        for assignment in assignments:
+            key = assignment.unique_key
+            if key not in seen and compute_diff(assignment, states_by_key.get(key)).is_new:
+                new_assignments.append(assignment)
+            seen.add(key)
+        if len(new_assignments) < 2:
+            return created, failed
+
+        size = getattr(self.outlook, "BATCH_LIMIT", 20)
+        for start in range(0, len(new_assignments), size):
+            chunk = new_assignments[start : start + size]
+            tasks = [self._build_task(a) for a in chunk]
+            outcomes: list[object]
+            try:
+                outcomes = list(batch_create(self._task_list_id, tasks))
+            except GraphAPIError as e:
+                if getattr(e, "status_code", None) in (401, 403):
+                    for a in chunk:
+                        failed[a.unique_key] = e
+                    continue
+                outcomes = [e] * len(chunk)
+
+            new_states: list[SyncState] = []
+            unknown: list[Assignment] = []
+            for assignment, outcome in zip(chunk, outcomes, strict=True):
+                if isinstance(outcome, OutlookTask):
+                    new_states.append(self._new_state(assignment, str(outcome.id)))
+                    continue
+                status = getattr(outcome, "status_code", None)
+                if status is None or status >= 500:
+                    unknown.append(assignment)
+                else:
+                    failed[assignment.unique_key] = outcome  # type: ignore[assignment]
+
+            if unknown:
+                try:
+                    adopted = self._find_existing_tasks(unknown)
+                except GraphAPIError as e:
+                    # Cannot tell whether these exist; creating again could duplicate them.
+                    logger.error(f"Could not verify {len(unknown)} tasks after a failed batch: {e}")
+                    for assignment in unknown:
+                        failed[assignment.unique_key] = e
+                    unknown = []
+                    adopted = {}
+                for assignment in unknown:
+                    task_id = adopted.get(assignment.unique_key)
+                    if task_id is not None:
+                        new_states.append(self._new_state(assignment, task_id))
+                        continue
+                    try:
+                        new_states.append(self._new_state(assignment, self._create_task_id(assignment)))
+                    except Exception as e:
+                        failed[assignment.unique_key] = e
+
+            if new_states:
+                for saved in self.state_store.save_many(new_states):
+                    states_by_key[saved.unique_key] = saved
+                    created.add(saved.unique_key)
+        return created, failed
+
+    def _create_task_id(self, assignment: Assignment) -> str:
+        created_task = self._retry_operation(
+            lambda: self.outlook.create_task(self._task_list_id, self._build_task(assignment)),
+            f"create task {assignment.display_title}",
+        )
+        return str(created_task.id)
+
+    def _find_existing_tasks(self, assignments: list[Assignment]) -> dict[tuple[int, int], str]:
+        """Map assignment keys to ids of tasks already in the list (matched on body metadata)."""
+        wanted = {a.unique_key for a in assignments}
+        existing = self.outlook.get_tasks(str(self._task_list_id))
+        found: dict[tuple[int, int], str] = {}
+        for task in existing:
+            meta = CanvasTaskMetadata.from_body_content(task.body_content or "")
+            if meta is None:
+                continue
+            key = (meta.canvas_course_id, meta.canvas_assignment_id)
+            if key in wanted and key not in found and task.id:
+                found[key] = task.id
+        return found
+
+    def _create_task(self, assignment: Assignment, *, save: bool = True) -> SyncState:
+        new_state = self._new_state(assignment, self._create_task_id(assignment))
         return self.state_store.save(new_state) if save else new_state
 
     def _update_task(

@@ -2,6 +2,7 @@
 
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Iterator, Optional
 from urllib.parse import urljoin
 
@@ -19,6 +20,7 @@ class CanvasClient:
 
     COURSES_ENDPOINT = "/api/v1/courses"
     ASSIGNMENTS_ENDPOINT = "/api/v1/courses/{course_id}/assignments"
+    MAX_FETCH_WORKERS = 4
     SUBMISSION_ENDPOINT = "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/self"
 
     def __init__(
@@ -93,6 +95,7 @@ class CanvasClient:
         query.setdefault("per_page", 100)
         first_url = urljoin(self.base_url, endpoint)
         url: Optional[str] = first_url
+        throttled = 0
 
         while url:
             try:
@@ -101,6 +104,13 @@ class CanvasClient:
                     params=query if url == first_url else None,
                     timeout=self.timeout,
                 )
+                if response.status_code == 403 and throttled < self._max_retries:
+                    remaining = response.headers.get("X-Rate-Limit-Remaining")
+                    if remaining and float(remaining) < 1:
+                        throttled += 1
+                        logger.warning("Rate limited, waiting before retry...")
+                        time.sleep(10)
+                        continue
                 response.raise_for_status()
                 data = response.json()
                 if isinstance(data, list):
@@ -165,9 +175,22 @@ class CanvasClient:
             raise
 
     def get_all_assignments(self) -> list[Assignment]:
+        courses = self.get_active_courses()
         all_assignments = []
-        for course in self.get_active_courses():
-            all_assignments.extend(self.get_assignments(course))
+        workers = min(self.MAX_FETCH_WORKERS, len(courses))
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(self.get_assignments, course) for course in courses]
+                try:
+                    for future in futures:
+                        all_assignments.extend(future.result())
+                except BaseException:
+                    for future in futures:
+                        future.cancel()
+                    raise
+        else:
+            for course in courses:
+                all_assignments.extend(self.get_assignments(course))
         logger.info(f"Total assignments across all courses: {len(all_assignments)}")
         return all_assignments
 
