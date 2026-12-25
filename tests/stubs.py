@@ -19,7 +19,14 @@ class Graph:
         self.lists = [{"id": "L1", "displayName": "Canvas Assignments"}]
         self.tasks = {}  # id -> task dict (insertion ordered)
         self.lock = threading.RLock()
-        self.counts = {"post": 0, "batch": 0, "get": 0, "patch": 0, "lists_get": 0, "lists_post": 0}
+        self.counts = {
+            "post": 0,
+            "batch": 0,
+            "get": 0,
+            "patch": 0,
+            "lists_get": 0,
+            "lists_post": 0,
+        }
         self.lists_page = 100
         self.tasks_page = 100
         self.cfg = {}
@@ -121,7 +128,10 @@ class Graph:
                     return self.page(g.lists, g.lists_page, q, "/v1.0/me/todo/lists")
                 if m == "POST" and path == "/me/todo/lists":
                     g.counts["lists_post"] += 1
-                    new_list = {"id": f"L{len(g.lists) + 1}", "displayName": body["displayName"]}
+                    new_list = {
+                        "id": f"L{len(g.lists) + 1}",
+                        "displayName": body["displayName"],
+                    }
                     g.lists.append(new_list)
                     return self._send(201, new_list)
                 mt = re.match(r"^/me/todo/lists/([^/]+)/tasks$", path)
@@ -141,7 +151,8 @@ class Graph:
                     t = g.tasks.get(mp.group(2))
                     if not t:
                         return self._send(
-                            404, {"error": {"code": "ErrorItemNotFound", "message": "nf"}}
+                            404,
+                            {"error": {"code": "ErrorItemNotFound", "message": "nf"}},
                         )
                     t.update(body)
                     return self._send(200, t)
@@ -149,7 +160,8 @@ class Graph:
                     t = g.tasks.get(mp.group(2))
                     if not t:
                         return self._send(
-                            404, {"error": {"code": "ErrorItemNotFound", "message": "nf"}}
+                            404,
+                            {"error": {"code": "ErrorItemNotFound", "message": "nf"}},
                         )
                     return self._send(200, t)
                 if m == "POST" and path == "/$batch":
@@ -161,7 +173,9 @@ class Graph:
                 chunk = items[skip : skip + size]
                 out = {"value": chunk}
                 if skip + size < len(items):
-                    out["@odata.nextLink"] = f"http://127.0.0.1:{g.port}{path}?skip={skip + size}"
+                    out["@odata.nextLink"] = (
+                        f"http://127.0.0.1:{g.port}{path}?skip={skip + size}"
+                    )
                 pf = g.cfg.get("page_hook")
                 if pf:
                     out = pf(out, skip, self) or out
@@ -188,7 +202,9 @@ class Graph:
         self.srv.daemon_threads = True
         self.port = self.srv.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}/v1.0"
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self.srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
         self.Handler = H
         return self
 
@@ -278,7 +294,9 @@ class Canvas:
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.srv.daemon_threads = True
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self.srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
         return self
 
     def stop(self):
