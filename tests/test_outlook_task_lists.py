@@ -4,7 +4,7 @@ import pytest
 
 from src.outlook.client import GraphAPIError, OutlookClient
 
-NEXT = "https://graph.example/me/todo/lists?$skip=2"
+NEXT = "https://graph.microsoft.com/v1.0/me/todo/lists?$skip=2"
 
 
 class FakeGraph:

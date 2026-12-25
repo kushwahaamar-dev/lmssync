@@ -4,6 +4,7 @@ import logging
 import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 import msal
 import requests
@@ -166,14 +167,37 @@ class OutlookClient:
             logger.error(error_msg)
             raise GraphAPIError(error_msg) from e
 
-    def get_task_lists(self) -> list[TaskList]:
-        task_lists: list[TaskList] = []
-        next_link: Optional[str] = self.TASK_LISTS_ENDPOINT
+    def _check_next_link(self, next_link: str, seen: set[str]) -> None:
+        """Refuse nextLinks that loop or point away from the configured Graph host."""
+        if next_link in seen:
+            raise GraphAPIError(f"Graph returned a repeated @odata.nextLink, stopping: {next_link}")
+        if next_link.startswith("http"):
+            target = urlsplit(next_link)
+            graph = urlsplit(self.GRAPH_BASE_URL)
+            if (target.scheme, target.netloc.lower()) != (graph.scheme, graph.netloc.lower()):
+                raise GraphAPIError(
+                    f"Refusing to follow @odata.nextLink to {target.netloc}; "
+                    f"the access token is only sent to {graph.netloc}"
+                )
+
+    def _get_pages(self, endpoint: str) -> list[dict]:
+        pages: list[dict] = []
+        seen: set[str] = set()
+        next_link: str | None = endpoint
         while next_link:
+            self._check_next_link(next_link, seen)
+            seen.add(next_link)
             response = self._make_request("GET", next_link)
-            task_lists.extend(TaskList.from_api_response(item) for item in response.get("value", []))
+            pages.append(response)
             next_link = response.get("@odata.nextLink")
-        return task_lists
+        return pages
+
+    def get_task_lists(self) -> list[TaskList]:
+        return [
+            TaskList.from_api_response(item)
+            for page in self._get_pages(self.TASK_LISTS_ENDPOINT)
+            for item in page.get("value", [])
+        ]
 
     def create_task_list(self, name: str) -> TaskList:
         logger.info(f"Creating task list: {name}")
@@ -187,13 +211,11 @@ class OutlookClient:
         return self.create_task_list(name)
 
     def get_tasks(self, list_id: str) -> list[OutlookTask]:
-        all_tasks: list[OutlookTask] = []
-        next_link: Optional[str] = self.TASKS_ENDPOINT.format(list_id=list_id)
-        while next_link:
-            response = self._make_request("GET", next_link)
-            all_tasks.extend(OutlookTask.from_api_response(item) for item in response.get("value", []))
-            next_link = response.get("@odata.nextLink")
-        return all_tasks
+        return [
+            OutlookTask.from_api_response(item)
+            for page in self._get_pages(self.TASKS_ENDPOINT.format(list_id=list_id))
+            for item in page.get("value", [])
+        ]
 
     def get_task(self, list_id: str, task_id: str) -> Optional[OutlookTask]:
         endpoint = self.TASK_ENDPOINT.format(list_id=list_id, task_id=task_id)
