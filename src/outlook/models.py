@@ -119,9 +119,6 @@ class OutlookTask:
             payload["categories"] = self.categories
         return payload
 
-    def to_update_payload(self, changes_only: dict) -> dict:
-        return build_update_payload(changes_only)
-
     @classmethod
     def from_api_response(cls, data: dict) -> "OutlookTask":
         due_date = None
