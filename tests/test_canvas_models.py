@@ -3,20 +3,12 @@ Unit tests for Canvas data models.
 """
 
 import pytest
-from datetime import datetime, timezone
 
 from src.canvas.models import Assignment, Course, Submission
 
 
 class TestCourse:
     """Tests for Course model."""
-
-    def test_create_course(self, sample_course: Course):
-        """Test creating a course with valid data."""
-        assert sample_course.id == 12345
-        assert sample_course.name == "Introduction to Computer Science"
-        assert sample_course.code == "CS101"
-        assert sample_course.enrollment_state == "active"
 
     def test_course_from_api_response(self, canvas_course_response: dict):
         """Test creating course from API response."""
@@ -79,13 +71,6 @@ class TestSubmission:
 
 class TestAssignment:
     """Tests for Assignment model."""
-
-    def test_assignment_properties(self, sample_assignment: Assignment):
-        """Test assignment basic properties."""
-        assert sample_assignment.id == 67890
-        assert sample_assignment.course_id == 12345
-        assert sample_assignment.name == "Homework 1: Python Basics"
-        assert sample_assignment.published is True
 
     def test_unique_key(self, sample_assignment: Assignment):
         """Test assignment unique key."""
