@@ -20,6 +20,23 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_TRUE_VALUES = ("1", "true", "yes", "on")
+_FALSE_VALUES = ("", "0", "false", "no", "off")
+
+
+def batching_disabled() -> bool:
+    """Read LMSSYNC_NO_BATCH as an on/off switch.
+
+    1/true/yes/on (any case) turn batching OFF; unset, empty, 0/false/no/off leave it ON.
+    Any other value is treated as "off" with a warning, so a typo falls back to the old path.
+    """
+    value = os.environ.get("LMSSYNC_NO_BATCH", "").strip().lower()
+    if value in _FALSE_VALUES:
+        return False
+    if value not in _TRUE_VALUES:
+        logger.warning(f"Unrecognised LMSSYNC_NO_BATCH={value!r}; treating it as set (batching off)")
+    return True
+
 
 @dataclass
 class SyncStats:
@@ -67,6 +84,7 @@ class SyncEngine:
         max_retries: int = 3,
         retry_delay: float = 1.0,
         batch_size: int = 50,
+        settle_waits: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0),
     ):
         self.canvas = canvas_client
         self.outlook = outlook_client
@@ -76,6 +94,7 @@ class SyncEngine:
         self.max_retries = max_retries
         self.retry_delay = retry_delay
         self.batch_size = max(1, batch_size)
+        self.settle_waits = settle_waits
 
         self._task_list_id: Optional[str] = None
         self._errors: list[SyncError] = []
@@ -229,14 +248,16 @@ class SyncEngine:
         """Create every brand-new task through Graph $batch before the main loop.
 
         Every task body carries its Canvas ids, which doubles as an idempotency
-        marker. So before creating anything the task list is read back, and tasks
-        that already exist for a "new" assignment (left behind by a run that died
-        between the Graph response and the state save) are adopted into the state
-        store instead of being created again. State is saved after each batch in
-        one transaction. When the outcome of a batch is unknown (connection
-        dropped, whole-request failure, item 5xx) the list is read back again
-        before anything is retried. If batching misbehaves the rest of the run
-        falls back to one POST per task.
+        marker. So before creating anything (even a single task) the task list is
+        read back, and tasks that already exist for a "new" assignment (left
+        behind by a run that died between the Graph response and the state save)
+        are adopted into the state store instead of being created again. State is
+        saved after each batch in one transaction. When the outcome of an item is
+        unknown (connection dropped, timeout, whole-request failure, item 5xx, no
+        reply for the item) nothing is resent blindly: the list is read back,
+        waiting and re-reading until the count stops changing, and items whose
+        outcome is still uncertain are left for the next sync. If batching
+        misbehaves the rest of the run falls back to one POST per task.
 
         Returns the keys created here and the keys that failed for good; the main
         loop counts them and skips them.
@@ -246,7 +267,7 @@ class SyncEngine:
         batch_create = getattr(self.outlook, "create_tasks_batch", None)
         if batch_create is None or self.dry_run:
             return created, failed
-        if os.environ.get("LMSSYNC_NO_BATCH", "").strip().lower() not in ("", "0", "false", "no"):
+        if batching_disabled():
             logger.info("LMSSYNC_NO_BATCH is set; creating tasks one by one")
             return created, failed
 
@@ -257,7 +278,7 @@ class SyncEngine:
             if key not in seen and compute_diff(assignment, states_by_key.get(key)).is_new:
                 new_assignments.append(assignment)
             seen.add(key)
-        if len(new_assignments) < 2:
+        if not new_assignments:
             return created, failed
 
         try:
@@ -273,6 +294,8 @@ class SyncEngine:
                 states_by_key,
             )
             new_assignments = [a for a in new_assignments if a.unique_key not in adopted]
+        if len(new_assignments) < 2:
+            return created, failed  # not worth a batch; the main loop creates a lone task
 
         size = getattr(self.outlook, "BATCH_LIMIT", 20)
         for start in range(0, len(new_assignments), size):
@@ -319,9 +342,9 @@ class SyncEngine:
         states_by_key: dict[tuple[int, int], SyncState],
         failed: dict[tuple[int, int], Exception],
     ) -> set[tuple[int, int]]:
-        """Resolve tasks whose creation outcome is unknown: adopt, else create singly."""
+        """Resolve tasks whose creation outcome is unknown: adopt, else create singly, else defer."""
         try:
-            existing = self._find_existing_tasks(unknown)
+            existing, settled = self._read_back_until_stable(unknown)
         except GraphAPIError as e:
             # Cannot tell whether these exist; creating again could duplicate them.
             logger.error(f"Could not verify {len(unknown)} tasks after a failed batch: {e}")
@@ -332,11 +355,47 @@ class SyncEngine:
         for assignment in unknown:
             task = existing.get(assignment.unique_key)
             try:
-                task_id = str(task.id) if task is not None else self._create_task_id(assignment)
-                states.append(self._new_state(assignment, task_id))
+                if task is not None:
+                    states.append(self._adopted_state(assignment, task))
+                elif settled:
+                    states.append(self._new_state(assignment, self._create_task_id(assignment)))
+                else:
+                    failed[assignment.unique_key] = GraphAPIError(
+                        "Outcome of the create is still unknown; left for the next sync"
+                    )
             except Exception as e:
                 failed[assignment.unique_key] = e
         return self._save_states(states, states_by_key)
+
+    def _read_back_until_stable(
+        self, assignments: list[Assignment]
+    ) -> tuple[dict[tuple[int, int], OutlookTask], bool]:
+        """Read the list back until every task shows up or the count stops changing.
+
+        A gateway timeout can leave the backend applying items after the reply, so
+        one read right away may see only some of them. Re-reads wait settle_waits
+        in turn; two re-reads in a row with the same count mean it has settled.
+        Returns the tasks found and whether the answer can be trusted: False means
+        the count was still moving when the wait budget ran out.
+        """
+        found = self._find_existing_tasks(assignments)
+        if len(found) == len(assignments):
+            return found, True
+        unchanged = 0
+        for wait in self.settle_waits:
+            time.sleep(wait)
+            previous = len(found)
+            found = self._find_existing_tasks(assignments)
+            if len(found) == len(assignments):
+                return found, True
+            unchanged = unchanged + 1 if len(found) == previous else 0
+            if unchanged >= 2:
+                return found, True
+        logger.warning(
+            f"Task list still changing after a failed batch ({len(found)}/{len(assignments)} found); "
+            "leaving the rest for the next sync"
+        )
+        return found, False
 
     def _save_states(
         self,
@@ -351,12 +410,19 @@ class SyncEngine:
 
     @staticmethod
     def _adopted_state(assignment: Assignment, task: OutlookTask) -> SyncState:
-        """State for a task that already exists, built from the task so the next diff fixes any drift."""
+        """State for a task that already exists, built so the next diff only fixes real drift.
+
+        Title and due date come from the task, so differences get corrected. The submission
+        state is the Canvas one when the task is already completed: the user (or an earlier
+        run) completed it, and it must stay completed even if Canvas shows no submission.
+        An open task is recorded as not submitted, so a submitted assignment completes it.
+        """
+        submitted = task.is_completed and assignment.is_submitted
         return SyncState(
             canvas_course_id=assignment.course_id,
             canvas_assignment_id=assignment.id,
             outlook_task_id=str(task.id),
-            last_seen_submission_state="submitted" if task.is_completed else "not_submitted",
+            last_seen_submission_state="submitted" if submitted else "not_submitted",
             last_seen_due_date=task.due_date.isoformat() if task.due_date else None,
             last_seen_title=task.title,
             is_archived=False,

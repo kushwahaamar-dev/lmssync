@@ -283,7 +283,7 @@ def test_throttled_item_without_retry_after_backs_off_exponentially(canvas, tmp_
     assert waits and set(waits) <= {1, 2, 4}
 
 
-def test_item_503_is_retried(canvas, tmp_path, no_sleep):
+def test_item_503_is_read_back_then_created(canvas, tmp_path, no_sleep):
     graph = GraphStub(latency=0, item_503_every=6)
     stats, _ = run_sync(canvas, graph, tmp_path / "s.db")
     assert stats.errors == 0 and len(graph.tasks) == 48 and titles_unique(graph)

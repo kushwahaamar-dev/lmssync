@@ -221,9 +221,12 @@ class OutlookClient:
         """Create up to BATCH_LIMIT tasks with one Graph $batch call.
 
         Returns one entry per input task, in order: the created task, or the
-        GraphAPIError for that item. Items rejected with 429 or 503 are resent
-        after their own Retry-After. A whole-request failure raises GraphAPIError,
-        and in that case the caller cannot assume the tasks were not created.
+        GraphAPIError for that item. Items rejected with 429 are resent after their
+        own Retry-After (a throttled item was not applied). Any other failure,
+        including a 5xx, comes back as that item's error: a 5xx can follow a
+        create that went through, so the caller must read the list back instead
+        of resending. A whole-request failure raises GraphAPIError, and in that
+        case the caller cannot assume the tasks were not created.
         """
         if len(tasks) > self.BATCH_LIMIT:
             raise ValueError(f"A Graph batch holds at most {self.BATCH_LIMIT} requests")
@@ -271,7 +274,7 @@ class OutlookClient:
                     status_code=status,
                     error_code=error.get("code"),
                 )
-                if status in (429, 503) and attempt < self._max_retries:
+                if status == 429 and attempt < self._max_retries:
                     headers = {k.lower(): v for k, v in (reply.get("headers") or {}).items()}
                     try:
                         wait = max(wait, int(headers["retry-after"]))
