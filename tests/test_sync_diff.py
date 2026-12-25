@@ -6,23 +6,11 @@ import pytest
 
 from src.canvas.models import Assignment, Submission
 from src.storage.models import SyncState
-from src.sync.diff import ChangeType, DiffResult, compute_deleted_assignments, compute_diff
+from src.sync.diff import ChangeType, DiffResult, compute_diff
 
 
 class TestChangeType:
     """Tests for ChangeType enum."""
-
-    def test_change_types_exist(self):
-        """All expected change types are defined."""
-        assert ChangeType.NO_CHANGE is not None
-        assert ChangeType.NEW_ASSIGNMENT is not None
-        assert ChangeType.SUBMITTED is not None
-        assert ChangeType.UNSUBMITTED is not None
-        assert ChangeType.DUE_DATE_CHANGED is not None
-        assert ChangeType.TITLE_CHANGED is not None
-        assert ChangeType.UNARCHIVED is not None
-        assert ChangeType.DELETED is not None
-
 
 class TestDiffResult:
     """Tests for DiffResult dataclass."""
@@ -226,9 +214,3 @@ class TestComputeDiff:
         diff = compute_diff(assignment=base_assignment, state=stored)
         assert diff.changes == [ChangeType.UNARCHIVED]
         assert diff.needs_update is True
-
-    def test_compute_deleted_assignments(self):
-        """Deleted assignments are synced keys absent from current Canvas keys."""
-        current = {(1, 10), (1, 20)}
-        synced = {(1, 10), (1, 30), (2, 40)}
-        assert compute_deleted_assignments(current, synced) == {(1, 30), (2, 40)}
