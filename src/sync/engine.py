@@ -227,10 +227,16 @@ class SyncEngine:
     ) -> tuple[set[tuple[int, int]], dict[tuple[int, int], Exception]]:
         """Create every brand-new task through Graph $batch before the main loop.
 
-        State is saved after each batch of up to BATCH_LIMIT tasks, so a crash can
-        orphan at most one batch. When the outcome of a batch is unknown (the
-        connection dropped, or an item came back 5xx), the list is read back and
-        tasks that already exist are adopted instead of created a second time.
+        Every task body carries its Canvas ids, which doubles as an idempotency
+        marker. So before creating anything the task list is read back, and tasks
+        that already exist for a "new" assignment (left behind by a run that died
+        between the Graph response and the state save) are adopted into the state
+        store instead of being created again. State is saved after each batch in
+        one transaction. When the outcome of a batch is unknown (connection
+        dropped, whole-request failure, item 5xx) the list is read back again
+        before anything is retried. If batching misbehaves the rest of the run
+        falls back to one POST per task.
+
         Returns the keys created here and the keys that failed for good; the main
         loop counts them and skips them.
         """
@@ -250,11 +256,26 @@ class SyncEngine:
         if len(new_assignments) < 2:
             return created, failed
 
+        try:
+            adopted = self._find_existing_tasks(new_assignments)
+        except GraphAPIError as e:
+            logger.warning(f"Could not read back the task list, creating tasks one by one: {e}")
+            return created, failed
+        if adopted:
+            logger.info(f"Adopting {len(adopted)} tasks left over from an interrupted sync")
+            self._save_states(
+                [self._adopted_state(a, adopted[a.unique_key]) for a in new_assignments
+                 if a.unique_key in adopted],
+                states_by_key,
+            )
+            new_assignments = [a for a in new_assignments if a.unique_key not in adopted]
+
         size = getattr(self.outlook, "BATCH_LIMIT", 20)
         for start in range(0, len(new_assignments), size):
             chunk = new_assignments[start : start + size]
             tasks = [self._build_task(a) for a in chunk]
             outcomes: list[object]
+            whole_request_failed = False
             try:
                 outcomes = list(batch_create(self._task_list_id, tasks))
             except GraphAPIError as e:
@@ -263,6 +284,7 @@ class SyncEngine:
                         failed[a.unique_key] = e
                     continue
                 outcomes = [e] * len(chunk)
+                whole_request_failed = True
 
             new_states: list[SyncState] = []
             unknown: list[Assignment] = []
@@ -271,36 +293,69 @@ class SyncEngine:
                     new_states.append(self._new_state(assignment, str(outcome.id)))
                     continue
                 status = getattr(outcome, "status_code", None)
-                if status is None or status >= 500:
+                if whole_request_failed or status is None or status >= 500:
                     unknown.append(assignment)
                 else:
                     failed[assignment.unique_key] = outcome  # type: ignore[assignment]
 
-            if unknown:
-                try:
-                    adopted = self._find_existing_tasks(unknown)
-                except GraphAPIError as e:
-                    # Cannot tell whether these exist; creating again could duplicate them.
-                    logger.error(f"Could not verify {len(unknown)} tasks after a failed batch: {e}")
-                    for assignment in unknown:
-                        failed[assignment.unique_key] = e
-                    unknown = []
-                    adopted = {}
-                for assignment in unknown:
-                    task_id = adopted.get(assignment.unique_key)
-                    if task_id is not None:
-                        new_states.append(self._new_state(assignment, task_id))
-                        continue
-                    try:
-                        new_states.append(self._new_state(assignment, self._create_task_id(assignment)))
-                    except Exception as e:
-                        failed[assignment.unique_key] = e
+            # Save what the response confirmed before anything else can go wrong.
+            created.update(self._save_states(new_states, states_by_key))
 
-            if new_states:
-                for saved in self.state_store.save_many(new_states):
-                    states_by_key[saved.unique_key] = saved
-                    created.add(saved.unique_key)
+            if unknown:
+                created.update(self._settle_unknown(unknown, states_by_key, failed))
+            if whole_request_failed:
+                logger.warning("Batch request failed; creating the remaining tasks one by one")
+                break
         return created, failed
+
+    def _settle_unknown(
+        self,
+        unknown: list[Assignment],
+        states_by_key: dict[tuple[int, int], SyncState],
+        failed: dict[tuple[int, int], Exception],
+    ) -> set[tuple[int, int]]:
+        """Resolve tasks whose creation outcome is unknown: adopt, else create singly."""
+        try:
+            existing = self._find_existing_tasks(unknown)
+        except GraphAPIError as e:
+            # Cannot tell whether these exist; creating again could duplicate them.
+            logger.error(f"Could not verify {len(unknown)} tasks after a failed batch: {e}")
+            for assignment in unknown:
+                failed[assignment.unique_key] = e
+            return set()
+        states: list[SyncState] = []
+        for assignment in unknown:
+            task = existing.get(assignment.unique_key)
+            try:
+                task_id = str(task.id) if task is not None else self._create_task_id(assignment)
+                states.append(self._new_state(assignment, task_id))
+            except Exception as e:
+                failed[assignment.unique_key] = e
+        return self._save_states(states, states_by_key)
+
+    def _save_states(
+        self,
+        states: list[SyncState],
+        states_by_key: dict[tuple[int, int], SyncState],
+    ) -> set[tuple[int, int]]:
+        keys: set[tuple[int, int]] = set()
+        for saved in self.state_store.save_many(states):
+            states_by_key[saved.unique_key] = saved
+            keys.add(saved.unique_key)
+        return keys
+
+    @staticmethod
+    def _adopted_state(assignment: Assignment, task: OutlookTask) -> SyncState:
+        """State for a task that already exists, built from the task so the next diff fixes any drift."""
+        return SyncState(
+            canvas_course_id=assignment.course_id,
+            canvas_assignment_id=assignment.id,
+            outlook_task_id=str(task.id),
+            last_seen_submission_state="submitted" if task.is_completed else "not_submitted",
+            last_seen_due_date=task.due_date.isoformat() if task.due_date else None,
+            last_seen_title=task.title,
+            is_archived=False,
+        )
 
     def _create_task_id(self, assignment: Assignment) -> str:
         created_task = self._retry_operation(
@@ -309,18 +364,17 @@ class SyncEngine:
         )
         return str(created_task.id)
 
-    def _find_existing_tasks(self, assignments: list[Assignment]) -> dict[tuple[int, int], str]:
-        """Map assignment keys to ids of tasks already in the list (matched on body metadata)."""
+    def _find_existing_tasks(self, assignments: list[Assignment]) -> dict[tuple[int, int], OutlookTask]:
+        """Tasks already in the list for these assignments (matched on body metadata)."""
         wanted = {a.unique_key for a in assignments}
-        existing = self.outlook.get_tasks(str(self._task_list_id))
-        found: dict[tuple[int, int], str] = {}
-        for task in existing:
+        found: dict[tuple[int, int], OutlookTask] = {}
+        for task in self.outlook.get_tasks(str(self._task_list_id)):
             meta = CanvasTaskMetadata.from_body_content(task.body_content or "")
-            if meta is None:
+            if meta is None or not task.id:
                 continue
             key = (meta.canvas_course_id, meta.canvas_assignment_id)
-            if key in wanted and key not in found and task.id:
-                found[key] = task.id
+            if key in wanted and key not in found:
+                found[key] = task
         return found
 
     def _create_task(self, assignment: Assignment, *, save: bool = True) -> SyncState:

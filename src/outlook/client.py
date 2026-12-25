@@ -269,9 +269,9 @@ class OutlookClient:
                 if status in (429, 503) and attempt < self._max_retries:
                     headers = {k.lower(): v for k, v in (reply.get("headers") or {}).items()}
                     try:
-                        wait = max(wait, int(headers.get("retry-after", 1)))
-                    except ValueError:
-                        wait = max(wait, 1)
+                        wait = max(wait, int(headers["retry-after"]))
+                    except (KeyError, ValueError, TypeError):
+                        wait = max(wait, 2**attempt)  # no usable Retry-After: back off exponentially
                     retry.append(i)
             if not retry:
                 break

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -10,6 +13,7 @@ import pytest
 from bench.bench_sync import CanvasStub, GraphStub, make_outlook
 from src.canvas.client import CanvasClient
 from src.canvas.models import CanvasAPIError
+from src.outlook.models import GraphAPIError, OutlookTask
 from src.storage.state_store import StateStore
 from src.sync.engine import SyncEngine
 
@@ -95,24 +99,6 @@ def test_transport_retries_cannot_resend_a_batch(canvas, tmp_path):
     assert len(graph.tasks) == 48
 
 
-def test_unverifiable_batch_creates_nothing_twice(canvas, tmp_path):
-    graph = GraphStub(latency=0, kill_after=5)
-    outlook = make_outlook(graph)
-    real_get = outlook.get_tasks
-
-    def broken(*a, **k):
-        raise __import__("src.outlook.models", fromlist=["x"]).GraphAPIError("down")
-
-    outlook.get_tasks = broken
-    with CanvasClient(canvas.url, "tok") as c:
-        stats = SyncEngine(c, outlook, StateStore(tmp_path / "s.db"), retry_delay=0).sync()
-    assert stats.errors == 20 and len(graph.tasks) == 48 - 20 + 5
-    outlook.get_tasks = real_get
-    with CanvasClient(canvas.url, "tok") as c:
-        SyncEngine(c, outlook, StateStore(tmp_path / "s.db"), retry_delay=0).sync()
-    assert len(graph.tasks) >= 48  # the 5 orphans are the old behaviour's duplicate risk
-
-
 def test_parallel_fetch_keeps_course_order():
     stub = CanvasStub(courses=7, per_course=3, latency=0.0)
     with CanvasClient(stub.url, "tok") as c:
@@ -134,3 +120,239 @@ def test_parallel_fetch_propagates_errors():
         c.get_assignments = flaky
         with pytest.raises(CanvasAPIError):
             c.get_all_assignments()
+
+
+# --- readback and crash recovery -------------------------------------------------
+
+
+def titles_unique(graph) -> bool:
+    bodies = [t["body"]["content"] for t in graph.tasks.values()]
+    return len(bodies) == len(set(bodies))
+
+
+class Crash(BaseException):
+    """Stands in for the process dying; not an Exception, so the engine cannot swallow it."""
+
+
+def rerun_and_check(canvas, graph, db):
+    stats, _ = run_sync(canvas, graph, db)
+    assert stats.errors == 0
+    assert len(graph.tasks) == 48 and titles_unique(graph)
+    assert StateStore(db).count() == 48
+    again, _ = run_sync(canvas, graph, db)
+    assert again.created == 0 and again.updated == 0 and len(graph.tasks) == 48
+
+
+def test_crash_before_send_loses_nothing(canvas, tmp_path, monkeypatch):
+    graph = GraphStub(latency=0)
+    outlook = make_outlook(graph)
+    calls = {"n": 0}
+    real = outlook.create_tasks_batch
+
+    def dies_on_second(list_id, tasks):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise Crash
+        return real(list_id, tasks)
+
+    outlook.create_tasks_batch = dies_on_second
+    with CanvasClient(canvas.url, "tok") as c, pytest.raises(Crash):
+        SyncEngine(c, outlook, StateStore(tmp_path / "s.db")).sync()
+    assert len(graph.tasks) == 20 and StateStore(tmp_path / "s.db").count() == 20
+    rerun_and_check(canvas, graph, tmp_path / "s.db")
+
+
+def test_crash_after_response_before_save_creates_no_duplicates(canvas, tmp_path, monkeypatch):
+    graph = GraphStub(latency=0)
+
+    def dies(self, states):
+        raise Crash
+
+    monkeypatch.setattr(StateStore, "save_many", dies)
+    with CanvasClient(canvas.url, "tok") as c, pytest.raises(Crash):
+        SyncEngine(c, make_outlook(graph), StateStore(tmp_path / "s.db")).sync()
+    assert len(graph.tasks) == 20 and StateStore(tmp_path / "s.db").count() == 0
+    monkeypatch.undo()
+    rerun_and_check(canvas, graph, tmp_path / "s.db")
+
+
+def test_crash_mid_save_creates_no_duplicates(canvas, tmp_path, monkeypatch):
+    graph = GraphStub(latency=0)
+    real = StateStore.save_many
+
+    def half_then_die(self, states):
+        states = list(states)
+        real(self, states[: len(states) // 2])
+        raise Crash
+
+    monkeypatch.setattr(StateStore, "save_many", half_then_die)
+    with CanvasClient(canvas.url, "tok") as c, pytest.raises(Crash):
+        SyncEngine(c, make_outlook(graph), StateStore(tmp_path / "s.db")).sync()
+    assert StateStore(tmp_path / "s.db").count() == 10
+    monkeypatch.undo()
+    rerun_and_check(canvas, graph, tmp_path / "s.db")
+
+
+CHILD = """
+import os, sys, types
+sys.path.insert(0, os.getcwd())
+from bench.bench_sync import make_outlook
+from src.canvas.client import CanvasClient
+from src.storage.state_store import StateStore
+from src.sync.engine import SyncEngine
+real = StateStore.save_many
+def die(self, states):
+    states = list(states)
+    if os.environ["KILL"] == "mid_save":
+        real(self, states[: len(states) // 2])
+    os._exit(9)
+StateStore.save_many = die
+outlook = make_outlook(types.SimpleNamespace(url=os.environ["GRAPH"]))
+with CanvasClient(os.environ["CANVAS"], "tok") as c:
+    SyncEngine(c, outlook, StateStore(sys.argv[1])).sync()
+"""
+
+
+@pytest.mark.parametrize("kill", ["after_response", "mid_save"])
+def test_real_process_kill_then_rerun(canvas, tmp_path, kill):
+    graph = GraphStub(latency=0)
+    env = {**os.environ, "KILL": kill, "GRAPH": graph.url, "CANVAS": canvas.url, "PYTHONPATH": "."}
+    done = subprocess.run([sys.executable, "-c", CHILD, str(tmp_path / "s.db")], env=env,
+                          capture_output=True, timeout=60)
+    assert done.returncode == 9, done.stderr.decode()[-500:]
+    assert len(graph.tasks) == 20
+    rerun_and_check(canvas, graph, tmp_path / "s.db")
+
+
+def test_adopted_task_that_drifted_gets_updated(canvas, tmp_path, monkeypatch):
+    graph = GraphStub(latency=0)
+
+    def dies(self, states):
+        raise Crash
+
+    monkeypatch.setattr(StateStore, "save_many", dies)
+    with CanvasClient(canvas.url, "tok") as c, pytest.raises(Crash):
+        SyncEngine(c, make_outlook(graph), StateStore(tmp_path / "s.db")).sync()
+    monkeypatch.undo()
+    first = next(iter(graph.tasks.values()))
+    first["title"] = "renamed in To Do"
+    stats, _ = run_sync(canvas, graph, tmp_path / "s.db")
+    assert len(graph.tasks) == 48 and titles_unique(graph)
+    assert stats.created == 28 and stats.updated == 1 and stats.errors == 0
+
+
+def test_failed_readback_degrades_to_one_by_one(canvas, tmp_path):
+    graph = GraphStub(latency=0)
+    outlook = make_outlook(graph)
+
+    def broken(list_id):
+        raise GraphAPIError("down")
+
+    outlook.get_tasks = broken
+    with CanvasClient(canvas.url, "tok") as c:
+        stats = SyncEngine(c, outlook, StateStore(tmp_path / "s.db"), retry_delay=0).sync()
+    assert stats.created == 48 and graph.batch_requests == 0 and len(graph.tasks) == 48
+
+
+def test_unverifiable_unknown_outcome_creates_nothing_twice(canvas, tmp_path):
+    graph = GraphStub(latency=0, kill_after=5)
+    outlook = make_outlook(graph)
+    real_get, calls = outlook.get_tasks, {"n": 0}
+
+    def second_readback_fails(list_id):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise GraphAPIError("down")
+        return real_get(list_id)
+
+    outlook.get_tasks = second_readback_fails
+    with CanvasClient(canvas.url, "tok") as c:
+        stats = SyncEngine(c, outlook, StateStore(tmp_path / "s.db"), retry_delay=0).sync()
+    assert stats.errors == 20
+    assert len(graph.tasks) == 5 + 28  # 5 from the dropped batch, 28 from the other batches
+    outlook.get_tasks = real_get
+    rerun_and_check(canvas, graph, tmp_path / "s.db")
+
+
+# --- documented Graph $batch behaviour ---------------------------------------------
+
+
+def test_batches_never_exceed_twenty_and_run_one_at_a_time(canvas, tmp_path):
+    graph = GraphStub(latency=0)
+    run_sync(canvas, graph, tmp_path / "s.db")
+    assert graph.batch_sizes == [20, 20, 8]
+    assert graph.max_in_flight == 1 and graph.limit_429s == 0
+
+
+def test_client_refuses_more_than_twenty():
+    outlook = make_outlook(GraphStub(latency=0))
+    with pytest.raises(ValueError):
+        outlook.create_tasks_batch("L", [OutlookTask(title=str(i)) for i in range(21)])
+
+
+def test_results_follow_input_order_even_when_responses_do_not(tmp_path):
+    graph = GraphStub(latency=0)
+    outlook = make_outlook(graph)
+    tasks = [OutlookTask(title=f"t{i}") for i in range(15)]
+    results = outlook.create_tasks_batch("L", tasks)
+    assert [r.title for r in results] == [t.title for t in tasks]
+
+
+def test_throttled_item_without_retry_after_backs_off_exponentially(canvas, tmp_path, no_sleep, monkeypatch):
+    waits: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda s: waits.append(s) if s >= 1 else None)
+    graph = GraphStub(latency=0, item_429_every=4, omit_retry_after=True)
+    stats, _ = run_sync(canvas, graph, tmp_path / "s.db")
+    assert stats.errors == 0 and len(graph.tasks) == 48
+    assert waits and set(waits) <= {1, 2, 4}
+
+
+def test_item_503_is_retried(canvas, tmp_path, no_sleep):
+    graph = GraphStub(latency=0, item_503_every=6)
+    stats, _ = run_sync(canvas, graph, tmp_path / "s.db")
+    assert stats.errors == 0 and len(graph.tasks) == 48 and titles_unique(graph)
+
+
+def test_item_429_gives_up_after_max_retries_without_duplicates(canvas, tmp_path, no_sleep):
+    graph = GraphStub(latency=0, item_429_every=1)  # every item throttled, forever
+    stats, _ = run_sync(canvas, graph, tmp_path / "s.db")
+    assert stats.errors == 48 and len(graph.tasks) == 0
+    graph.item_429_every = 0
+    stats, _ = run_sync(canvas, graph, tmp_path / "s.db")
+    assert stats.created == 48 and len(graph.tasks) == 48
+
+
+def test_whole_batch_429_honours_retry_after(canvas, tmp_path, no_sleep):
+    graph = GraphStub(latency=0, fail_batches=[429])
+    stats, _ = run_sync(canvas, graph, tmp_path / "s.db")
+    assert stats.errors == 0 and len(graph.tasks) == 48 and titles_unique(graph)
+    assert no_sleep and no_sleep[0] == 1
+
+
+def test_whole_batch_502_is_unknown_and_checked_before_retrying(canvas, tmp_path):
+    graph = GraphStub(latency=0, fail_batches=[502])
+    stats, _ = run_sync(canvas, graph, tmp_path / "s.db")
+    assert stats.errors == 0 and len(graph.tasks) == 48 and titles_unique(graph)
+
+
+def test_batch_unsupported_falls_back_to_single_creates(canvas, tmp_path):
+    graph = GraphStub(latency=0, batch_unsupported=True)
+    stats, _ = run_sync(canvas, graph, tmp_path / "s.db")
+    assert stats.created == 48 and stats.errors == 0 and len(graph.tasks) == 48
+    assert graph.batch_requests == 1  # gave up on batching after the first rejection
+
+
+def test_forbidden_batch_degrades_to_single_creates_without_duplicates(canvas, tmp_path):
+    # GraphAPIError.status_code is None for HTTP errors raised by _make_request (pre-existing),
+    # so a whole-request 403 is treated as "outcome unknown": read back, then create singly.
+    graph = GraphStub(latency=0, fail_batches=[403])
+    stats, _ = run_sync(canvas, graph, tmp_path / "s.db")
+    assert stats.created == 48 and stats.errors == 0
+    assert len(graph.tasks) == 48 and titles_unique(graph)
+
+
+def test_item_headers_are_case_insensitive_and_content_type_is_sent(tmp_path):
+    graph = GraphStub(latency=0)
+    outlook = make_outlook(graph)
+    assert len(outlook.create_tasks_batch("L", [OutlookTask(title="a"), OutlookTask(title="b")])) == 2
+    assert all(isinstance(r, OutlookTask) for r in outlook.create_tasks_batch("L", [OutlookTask(title="c")]))

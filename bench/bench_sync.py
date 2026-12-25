@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -103,11 +104,20 @@ class GraphStub:
         item_429_every: int = 0,
         kill_after: int | None = None,
         reject_titles: tuple[str, ...] = (),
+        item_503_every: int = 0,
+        omit_retry_after: bool = False,
+        fail_batches: list[int] | None = None,
+        batch_unsupported: bool = False,
     ):
         self.latency, self.model = latency, model
         self.item_429_every = item_429_every
         self.kill_after = kill_after
         self.reject_titles = reject_titles
+        self.item_503_every = item_503_every
+        self.omit_retry_after = omit_retry_after
+        self.fail_batches = list(fail_batches or [])
+        self.batch_unsupported = batch_unsupported
+        self.batch_sizes: list[int] = []
         self.tasks: dict[str, dict] = {}
         self.requests = 0
         self.batch_requests = 0
@@ -179,34 +189,72 @@ class GraphStub:
                 finally:
                     self._leave()
 
+            def do_PATCH(self) -> None:
+                length = int(self.headers.get("Content-Length", 0))
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                task = stub.tasks.get(self.path.rsplit("/", 1)[-1])
+                if task is None:
+                    return self._send(404, {"error": {"code": "itemNotFound", "message": "gone"}})
+                task.update(payload)
+                self._send(200, task)
+
             def _batch(self, payload: dict) -> None:
-                items = payload["requests"]
+                """Behaves as documented for JSON batching on learn.microsoft.com."""
+                items = payload.get("requests", [])
                 with stub._lock:
                     stub.batch_requests += 1
+                    stub.batch_sizes.append(len(items))
+                    scripted = stub.fail_batches.pop(0) if stub.fail_batches else None
+                ids = [str(item.get("id", "")).lower() for item in items]
+                if scripted is not None:
+                    headers = {"Retry-After": "1"} if scripted == 429 else {}
+                    return self._send(scripted, {"error": {"code": "scripted", "message": "x"}}, headers)
+                if stub.batch_unsupported or len(items) > 20 or len(set(ids)) != len(ids):
+                    return self._send(400, {"error": {"code": "BadRequest", "message": "bad batch"}})
+                # Graph hands Outlook at most four unordered items at a time.
                 rounds = math.ceil(len(items) / MAILBOX_CONCURRENCY)
-                if stub.model == "rtt":
-                    time.sleep(stub.latency + 0.05 * rounds)
-                else:
-                    time.sleep(0.2 * rounds)
-                responses = []
-                for n, item in enumerate(items):
+                time.sleep(stub.latency + 0.05 * rounds if stub.model == "rtt" else 0.2 * rounds)
+                responses: list[dict] = []
+                lock = threading.Lock()
+                killed = threading.Event()
+
+                def run(n_item: tuple[int, dict]) -> None:
+                    n, item = n_item
+                    if stub.kill_after is not None and n >= stub.kill_after:
+                        killed.set()
+                        return
                     with stub._lock:
                         stub._item_counter += 1
                         counter = stub._item_counter
-                    if stub.kill_after is not None and n >= stub.kill_after:
-                        stub.kill_after = None  # drop the connection once
-                        self.close_connection = True
-                        self.connection.shutdown(2)
-                        return
                     if stub.item_429_every and counter % stub.item_429_every == 0:
                         stub.item_429s += 1
-                        responses.append({"id": item["id"], "status": 429,
-                                          "headers": {"Retry-After": "1"},
-                                          "body": {"error": {"code": "TooManyRequests", "message": "slow"}}})
-                        continue
-                    status, body = stub._create(item["body"])
-                    responses.append({"id": item["id"], "status": status, "body": body})
-                self._send(200, {"responses": list(reversed(responses))})
+                        headers = {} if stub.omit_retry_after else {"Retry-After": "1"}
+                        reply = {"id": item["id"], "status": 429, "headers": headers,
+                                 "body": {"error": {"code": "TooManyRequests", "message": "slow"}}}
+                    elif stub.item_503_every and counter % stub.item_503_every == 0:
+                        reply = {"id": item["id"], "status": 503, "headers": {"Retry-After": "1"},
+                                 "body": {"error": {"code": "serviceNotAvailable", "message": "x"}}}
+                    elif item.get("body") is not None and "content-type" not in {
+                        k.lower() for k in item.get("headers", {})
+                    }:
+                        reply = {"id": item["id"], "status": 400,
+                                 "body": {"error": {"code": "BadRequest", "message": "Content-Type"}}}
+                    else:
+                        status, body = stub._create(item["body"])
+                        reply = {"id": item["id"], "status": status,
+                                 "headers": {"Content-Type": "application/json"}, "body": body}
+                    with lock:
+                        responses.append(reply)
+
+                with ThreadPoolExecutor(MAILBOX_CONCURRENCY) as pool:
+                    list(pool.map(run, enumerate(items)))
+                if killed.is_set():
+                    stub.kill_after = None  # drop the connection once, after applying the first N
+                    self.close_connection = True
+                    self.connection.shutdown(2)
+                    return
+                responses.reverse()  # responses may come back in any order
+                self._send(200, {"responses": responses})
 
         self.server, self.port = _serve(Handler)
 
@@ -233,6 +281,7 @@ def stub_msal() -> None:
 
 def make_outlook(graph: GraphStub, max_retries: int = 3):
     import msal
+
     from src.outlook.client import OutlookClient
 
     msal.SerializableTokenCache = lambda: types.SimpleNamespace(has_state_changed=False)  # type: ignore[attr-defined]
