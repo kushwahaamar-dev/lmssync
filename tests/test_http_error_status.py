@@ -36,11 +36,8 @@ def outlook_client(status):
 
 
 def canvas_client(status):
-    client = CanvasClient.__new__(CanvasClient)
+    client = CanvasClient("https://canvas.example", "token", max_retries=0)
     client._session = StubSession(error_response(status))
-    client.base_url = "https://canvas.example/"
-    client.timeout = 1.0
-    client._max_retries = 0
     return client
 
 
