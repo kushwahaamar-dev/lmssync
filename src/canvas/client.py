@@ -81,7 +81,7 @@ class CanvasClient:
             logger.error(error_msg)
             raise CanvasAPIError(
                 error_msg,
-                status_code=e.response.status_code if e.response else None,
+                status_code=e.response.status_code if e.response is not None else None,
             ) from e
         except requests.exceptions.RequestException as e:
             error_msg = f"Canvas request failed: {e}"

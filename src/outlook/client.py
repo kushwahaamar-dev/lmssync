@@ -158,7 +158,7 @@ class OutlookClient:
             logger.error(error_msg)
             raise GraphAPIError(
                 error_msg,
-                status_code=e.response.status_code if e.response else None,
+                status_code=e.response.status_code if e.response is not None else None,
                 error_code=error_code,
             ) from e
         except requests.exceptions.RequestException as e:
