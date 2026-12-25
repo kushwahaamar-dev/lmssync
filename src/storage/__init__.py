@@ -1,6 +1,6 @@
 """Persistent state storage module."""
 
-from .models import SyncState
 from .state_store import StateStore
+from .models import SyncState
 
 __all__ = ["StateStore", "SyncState"]

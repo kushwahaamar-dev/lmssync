@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
@@ -244,6 +245,9 @@ class SyncEngine:
         failed: dict[tuple[int, int], Exception] = {}
         batch_create = getattr(self.outlook, "create_tasks_batch", None)
         if batch_create is None or self.dry_run:
+            return created, failed
+        if os.environ.get("LMSSYNC_NO_BATCH", "").strip().lower() not in ("", "0", "false", "no"):
+            logger.info("LMSSYNC_NO_BATCH is set; creating tasks one by one")
             return created, failed
 
         new_assignments: list[Assignment] = []

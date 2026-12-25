@@ -245,20 +245,25 @@ class OutlookClient:
                 ]
             }
             response = self._make_request("POST", "/$batch", data=body, session=self._batch_session)
-            items = response.get("responses", []) if isinstance(response, dict) else []
-            replies = {str(r.get("id")): r for r in items}
+            items = response.get("responses") if isinstance(response, dict) else None
+            if not isinstance(items, list):
+                raise GraphAPIError("Unexpected $batch response: no 'responses' list")
+            replies = {str(r.get("id")): r for r in items if isinstance(r, dict)}
+            if any(str(i) not in replies for i in pending):
+                # Some items have no answer, so we cannot tell what happened to them.
+                raise GraphAPIError("Unexpected $batch response: items missing from the reply")
 
             retry: list[int] = []
             wait = 0
             for i in pending:
-                reply = replies.get(str(i))
-                if reply is None:
-                    results[i] = GraphAPIError("Graph batch response missing this item")
-                    continue
+                reply = replies[str(i)]
                 status = reply.get("status")
                 payload = reply.get("body") or {}
-                if status is not None and 200 <= status < 300:
-                    results[i] = OutlookTask.from_api_response(payload)
+                if isinstance(status, int) and 200 <= status < 300:
+                    try:
+                        results[i] = OutlookTask.from_api_response(payload)
+                    except (KeyError, ValueError, TypeError, AttributeError) as e:
+                        raise GraphAPIError(f"Unexpected $batch item body: {e}") from e
                     continue
                 error = payload.get("error", {}) if isinstance(payload, dict) else {}
                 results[i] = GraphAPIError(

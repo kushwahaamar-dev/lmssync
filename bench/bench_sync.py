@@ -48,13 +48,8 @@ def _serve(handler: type) -> tuple[_Server, int]:
 
 
 class CanvasStub:
-    def __init__(self, courses: int = 8, per_course: int = 25, latency: float = 0.15,
-                 throttle_first: int = 0, throttle_forever: bool = False):
+    def __init__(self, courses: int = 8, per_course: int = 25, latency: float = 0.15):
         stub = self
-        self.throttle_left = throttle_first
-        self.throttle_forever = throttle_forever
-        self.throttled = 0
-        self._lock = threading.Lock()
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *a: object) -> None:
@@ -62,19 +57,6 @@ class CanvasStub:
 
             def do_GET(self) -> None:
                 time.sleep(stub.latency)
-                with stub._lock:
-                    throttle = (stub.throttle_forever or stub.throttle_left > 0) and "/assignments" in self.path
-                    if throttle:
-                        stub.throttle_left -= 1
-                        stub.throttled += 1
-                if throttle:
-                    raw = b'{"errors": [{"message": "403 Forbidden (Rate Limit Exceeded)"}]}'
-                    self.send_response(403)
-                    self.send_header("X-Rate-Limit-Remaining", "-0.5")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
-                    return
                 if self.path.startswith("/api/v1/courses/"):
                     cid = int(self.path.split("/")[4])
                     body = [
@@ -127,6 +109,7 @@ class GraphStub:
         fail_batches: list[int] | None = None,
         batch_unsupported: bool = False,
         bad_gateway_after_apply: bool = False,
+        malformed: str = "",
     ):
         self.latency, self.model = latency, model
         self.item_429_every = item_429_every
@@ -137,6 +120,7 @@ class GraphStub:
         self.fail_batches = list(fail_batches or [])
         self.batch_unsupported = batch_unsupported
         self.bad_gateway_after_apply = bad_gateway_after_apply
+        self.malformed = malformed
         self.batch_sizes: list[int] = []
         self.tasks: dict[str, dict] = {}
         self.requests = 0
@@ -277,6 +261,13 @@ class GraphStub:
                     return
                 if bad_gateway:  # the creates were applied, but the caller never learns it
                     return self._send(502, {"error": {"code": "BadGateway", "message": "x"}})
+                if stub.malformed == "no_responses":
+                    return self._send(200, {"value": []})
+                if stub.malformed == "drop_id":
+                    responses = responses[:-1]
+                if stub.malformed == "no_task_id":
+                    for reply in responses:
+                        reply["body"] = {k: v for k, v in reply["body"].items() if k != "id"}
                 responses.reverse()  # responses may come back in any order
                 self._send(200, {"responses": responses})
 

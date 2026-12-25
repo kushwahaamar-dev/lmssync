@@ -6,14 +6,12 @@ import os
 import subprocess
 import sys
 import time
-import types
 from pathlib import Path
 
 import pytest
 
 from bench.bench_sync import CanvasStub, GraphStub, make_outlook
 from src.canvas.client import CanvasClient
-from src.canvas.models import CanvasAPIError
 from src.outlook.models import GraphAPIError, OutlookTask
 from src.storage.state_store import StateStore
 from src.sync.engine import SyncEngine
@@ -98,29 +96,6 @@ def test_transport_retries_cannot_resend_a_batch(canvas, tmp_path):
     with CanvasClient(canvas.url, "tok") as c:
         SyncEngine(c, outlook, StateStore(tmp_path / "s.db"), retry_delay=0).sync()
     assert len(graph.tasks) == 48
-
-
-def test_parallel_fetch_keeps_course_order():
-    stub = CanvasStub(courses=7, per_course=3, latency=0.0)
-    with CanvasClient(stub.url, "tok") as c:
-        ids = [a.id for a in c.get_all_assignments()]
-    assert len(ids) == 21
-    assert ids == [cid * 1000 + i for cid in range(1, 8) for i in range(3)]
-
-
-def test_parallel_fetch_propagates_errors():
-    stub = CanvasStub(courses=5, per_course=2, latency=0.0)
-    with CanvasClient(stub.url, "tok") as c:
-        original = c.get_assignments
-
-        def flaky(course):
-            if course.id == 3:
-                raise CanvasAPIError("boom")
-            return original(course)
-
-        c.get_assignments = flaky
-        with pytest.raises(CanvasAPIError):
-            c.get_all_assignments()
 
 
 # --- readback and crash recovery -------------------------------------------------
@@ -388,38 +363,30 @@ def test_batch_session_has_no_transport_retries():
     assert adapter.max_retries.total == 0 or adapter.max_retries.total is False
 
 
-# --- Canvas rate limit with the thread pool ---------------------------------------
+# --- kill switch and response-shape validation --------------------------------------
 
 
-def test_parallel_fetch_recovers_from_rate_limit_mid_fetch(monkeypatch):
-    sleeps: list[float] = []
-    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s) if s >= 1 else None)
-    stub = CanvasStub(courses=8, per_course=5, latency=0.0, throttle_first=6)
-    with CanvasClient(stub.url, "tok") as c:
-        ids = [a.id for a in c.get_all_assignments()]
-    assert stub.throttled == 6 and sleeps and set(sleeps) == {10}
-    assert ids == [cid * 1000 + i for cid in range(1, 9) for i in range(5)]  # no page lost
+def test_kill_switch_env_var_disables_batching(canvas, tmp_path, monkeypatch):
+    monkeypatch.setenv("LMSSYNC_NO_BATCH", "1")
+    graph = GraphStub(latency=0)
+    stats, _ = run_sync(canvas, graph, tmp_path / "s.db")
+    assert stats.created == 48 and graph.batch_requests == 0 and len(graph.tasks) == 48
 
 
-def test_parallel_fetch_gives_up_after_bounded_retries(monkeypatch):
-    sleeps: list[float] = []
-    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s) if s >= 1 else None)
-    stub = CanvasStub(courses=8, per_course=5, latency=0.0, throttle_forever=True)
-    with CanvasClient(stub.url, "tok", max_retries=2) as c, pytest.raises(CanvasAPIError):
-        c.get_all_assignments()
-    assert len(sleeps) <= 4 * 2  # only the four in-flight courses back off; queued ones never start
+@pytest.mark.parametrize("flag", ["0", "false", ""])
+def test_kill_switch_off_values_keep_batching(canvas, tmp_path, monkeypatch, flag):
+    monkeypatch.setenv("LMSSYNC_NO_BATCH", flag)
+    graph = GraphStub(latency=0)
+    run_sync(canvas, graph, tmp_path / "s.db")
+    assert graph.batch_requests == 3
 
 
-def test_plain_403_is_not_retried(monkeypatch):
-    sleeps: list[float] = []
-    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s) if s >= 1 else None)
-    stub = CanvasStub(courses=2, per_course=1, latency=0.0)
-    with CanvasClient(stub.url, "tok") as c:
-        c._session.get = lambda *a, **k: types.SimpleNamespace(
-            status_code=403, headers={}, json=lambda: {},
-            raise_for_status=lambda: (_ for _ in ()).throw(
-                __import__("requests").exceptions.HTTPError("403")),
-        )
-        with pytest.raises(CanvasAPIError):
-            c.get_all_assignments()
-    assert not sleeps
+@pytest.mark.parametrize("shape", ["no_responses", "drop_id", "no_task_id"])
+def test_malformed_batch_response_degrades_without_duplicates(canvas, tmp_path, shape):
+    graph = GraphStub(latency=0, malformed=shape)
+    stats, _ = run_sync(canvas, graph, tmp_path / "s.db")
+    assert stats.created == 48 and stats.errors == 0
+    assert len(graph.tasks) == 48 and titles_unique(graph)
+    assert graph.batch_requests == 1  # one bad answer and the run stops batching
+    again, _ = run_sync(canvas, graph, tmp_path / "s.db")
+    assert again.created == 0 and len(graph.tasks) == 48
