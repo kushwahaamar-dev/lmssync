@@ -2,6 +2,8 @@
 Unit tests for Canvas data models.
 """
 
+from datetime import datetime, timezone
+
 import pytest
 
 from src.canvas.models import Assignment, Course, Submission, parse_iso_datetime
