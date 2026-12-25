@@ -1,5 +1,6 @@
 """Canvas LMS data models. All IDs are positive integers forming primary identity."""
 
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Optional
@@ -25,6 +26,8 @@ def parse_iso_datetime(value: Optional[str]) -> Optional[datetime]:
         return None
     if value.endswith("Z"):
         value = value[:-1] + "+00:00"
+    # Graph sends 7 fractional digits; fromisoformat on 3.10 takes only 3 or 6.
+    value = re.sub(r"(\.\d{6})\d+", r"\1", value)
     return datetime.fromisoformat(value)
 
 

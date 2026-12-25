@@ -5,7 +5,7 @@ Unit tests for Canvas data models.
 import pytest
 from datetime import datetime, timezone
 
-from src.canvas.models import Assignment, Course, Submission
+from src.canvas.models import Assignment, Course, Submission, parse_iso_datetime
 
 
 class TestCourse:
@@ -134,3 +134,10 @@ class TestAssignment:
         assert assignment.name == "Homework 1: Python Basics"
         assert assignment.due_at is not None
         assert assignment.is_submitted is True
+
+
+def test_parse_iso_datetime_graph_seven_digit_fraction():
+    assert parse_iso_datetime("2026-01-20T00:00:00.0000000") == datetime(2026, 1, 20)
+    assert parse_iso_datetime("2026-01-20T10:30:00.1234567Z") == datetime(
+        2026, 1, 20, 10, 30, 0, 123456, tzinfo=timezone.utc
+    )
