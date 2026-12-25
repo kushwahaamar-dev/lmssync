@@ -102,6 +102,22 @@ Common issues and how to resolve them.
 
 ---
 
+### Batched task creation (`LMSSYNC_NO_BATCH`)
+
+New tasks are created through Microsoft Graph `$batch` (20 per request) when a sync has two or more of them. Microsoft's documentation does not cover creating To Do tasks inside `$batch`, so this has only been exercised against a local stub.
+
+`LMSSYNC_NO_BATCH` is an on/off switch for turning batching **off**:
+
+| Value (case-insensitive) | Effect |
+|---|---|
+| `1`, `true`, `yes`, `on` | batching disabled, one POST per task |
+| unset, empty, `0`, `false`, `no`, `off` | batching enabled |
+| anything else | treated as set (batching disabled), with a warning in the log |
+
+When a create has an unknown outcome (timeout, 5xx, a gateway error), the task list is read back before anything is created again. Tasks that were created are adopted. If the list is still changing after a few seconds, the remaining tasks are reported as errors and left for the next sync, which adopts whatever the server finished applying. A completed task found in the list stays completed.
+
+---
+
 ### Tasks not marking complete when submitted in Canvas
 
 **Possible causes**:

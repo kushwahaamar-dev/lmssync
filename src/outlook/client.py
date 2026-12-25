@@ -30,6 +30,7 @@ class OutlookClient:
     TASK_LISTS_ENDPOINT = "/me/todo/lists"
     TASKS_ENDPOINT = "/me/todo/lists/{list_id}/tasks"
     TASK_ENDPOINT = "/me/todo/lists/{list_id}/tasks/{task_id}"
+    BATCH_LIMIT = 20
 
     def __init__(
         self,
@@ -68,6 +69,9 @@ class OutlookClient:
             allowed_methods=["GET", "POST", "PATCH", "DELETE"],
         )
         self._session.mount("https://", HTTPAdapter(max_retries=retry_strategy))
+        # $batch must never be resent by the transport: a dropped connection can
+        # leave some items created, and a blind resend would duplicate them.
+        self._batch_session = requests.Session()
         logger.info(f"Outlook client initialized for tenant {tenant_id}")
 
     def __repr__(self) -> str:
@@ -120,10 +124,11 @@ class OutlookClient:
         data: Optional[dict] = None,
         params: Optional[dict] = None,
         _attempt: int = 0,
+        session: Optional[requests.Session] = None,
     ) -> dict | list | None:
         url = endpoint if endpoint.startswith("http") else f"{self.GRAPH_BASE_URL}{endpoint}"
         try:
-            response = self._session.request(
+            response = (session or self._session).request(
                 method=method,
                 url=url,
                 headers=self._get_headers(),
@@ -135,13 +140,17 @@ class OutlookClient:
                 retry_after = int(response.headers.get("Retry-After", 60))
                 logger.warning(f"Rate limited. Waiting {retry_after} seconds...")
                 time.sleep(retry_after)
-                return self._make_request(method, endpoint, data, params, _attempt=_attempt + 1)
+                return self._make_request(
+                    method, endpoint, data, params, _attempt=_attempt + 1, session=session
+                )
 
             if response.status_code == 401 and _attempt < 1:
                 logger.info("Token expired, refreshing...")
                 self._access_token = None
                 self.authenticate()
-                return self._make_request(method, endpoint, data, params, _attempt=_attempt + 1)
+                return self._make_request(
+                    method, endpoint, data, params, _attempt=_attempt + 1, session=session
+                )
 
             response.raise_for_status()
             return None if response.status_code == 204 else response.json()
@@ -233,6 +242,80 @@ class OutlookClient:
             self._make_request("POST", endpoint, data=task.to_api_payload())
         )
 
+    def create_tasks_batch(
+        self, list_id: str, tasks: list[OutlookTask]
+    ) -> list[OutlookTask | GraphAPIError]:
+        """Create up to BATCH_LIMIT tasks with one Graph $batch call.
+
+        Returns one entry per input task, in order: the created task, or the
+        GraphAPIError for that item. Items rejected with 429 are resent after their
+        own Retry-After (a throttled item was not applied). Any other failure,
+        including a 5xx, comes back as that item's error: a 5xx can follow a
+        create that went through, so the caller must read the list back instead
+        of resending. A whole-request failure raises GraphAPIError, and in that
+        case the caller cannot assume the tasks were not created.
+        """
+        if len(tasks) > self.BATCH_LIMIT:
+            raise ValueError(f"A Graph batch holds at most {self.BATCH_LIMIT} requests")
+        endpoint = self.TASKS_ENDPOINT.format(list_id=list_id)
+        results: list[Optional[OutlookTask | GraphAPIError]] = [None] * len(tasks)
+        pending = list(range(len(tasks)))
+
+        for attempt in range(self._max_retries + 1):
+            body = {
+                "requests": [
+                    {
+                        "id": str(i),
+                        "method": "POST",
+                        "url": endpoint,
+                        "headers": {"Content-Type": "application/json"},
+                        "body": tasks[i].to_api_payload(),
+                    }
+                    for i in pending
+                ]
+            }
+            response = self._make_request("POST", "/$batch", data=body, session=self._batch_session)
+            items = response.get("responses") if isinstance(response, dict) else None
+            if not isinstance(items, list):
+                raise GraphAPIError("Unexpected $batch response: no 'responses' list")
+            replies = {str(r.get("id")): r for r in items if isinstance(r, dict)}
+            if any(str(i) not in replies for i in pending):
+                # Some items have no answer, so we cannot tell what happened to them.
+                raise GraphAPIError("Unexpected $batch response: items missing from the reply")
+
+            retry: list[int] = []
+            wait = 0
+            for i in pending:
+                reply = replies[str(i)]
+                status = reply.get("status")
+                payload = reply.get("body") or {}
+                if isinstance(status, int) and 200 <= status < 300:
+                    try:
+                        results[i] = OutlookTask.from_api_response(payload)
+                    except (KeyError, ValueError, TypeError, AttributeError) as e:
+                        raise GraphAPIError(f"Unexpected $batch item body: {e}") from e
+                    continue
+                error = payload.get("error", {}) if isinstance(payload, dict) else {}
+                results[i] = GraphAPIError(
+                    f"Graph API error: {error.get('message', status)}",
+                    status_code=status,
+                    error_code=error.get("code"),
+                )
+                if status == 429 and attempt < self._max_retries:
+                    headers = {k.lower(): v for k, v in (reply.get("headers") or {}).items()}
+                    try:
+                        wait = max(wait, int(headers["retry-after"]))
+                    except (KeyError, ValueError, TypeError):
+                        wait = max(wait, 2**attempt)  # no usable Retry-After: back off exponentially
+                    retry.append(i)
+            if not retry:
+                break
+            logger.warning(f"{len(retry)} batched creates throttled. Waiting {wait} seconds...")
+            time.sleep(wait)
+            pending = retry
+
+        return [r if r is not None else GraphAPIError("No result") for r in results]
+
     def update_task(self, list_id: str, task_id: str, updates: dict) -> OutlookTask:
         logger.info(f"Updating task {task_id}: {list(updates.keys())}")
         endpoint = self.TASK_ENDPOINT.format(list_id=list_id, task_id=task_id)
@@ -252,6 +335,7 @@ class OutlookClient:
     def close(self) -> None:
         self._save_token_cache()
         self._session.close()
+        self._batch_session.close()
 
     def __enter__(self) -> "OutlookClient":
         return self
