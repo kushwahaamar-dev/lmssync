@@ -5,7 +5,6 @@ Everything here talks to 127.0.0.1 stubs; no real Graph, Canvas or Microsoft acc
 
 from __future__ import annotations
 
-import threading
 import time
 from types import SimpleNamespace
 
@@ -84,41 +83,46 @@ def test_commit_then_failure_never_duplicates(env, kind, transport_retry):
     assert_clean(g, 20)
 
 
-def late_commit(delay):
-    """Gateway answers 504 at once while the backend keeps applying items, `delay` apart."""
+class LateCommit:
+    """Gateway answers 504 at once; the backend then applies `per_read` more items on every list read."""
 
-    def batch_fn(reqs, h):
-        def later():
-            for r in reqs:
-                time.sleep(delay)
-                g_.apply(r["body"])
+    def __init__(self, g, per_read):
+        self.g, self.per_read, self.pending = g, per_read, []
+        g.cfg["batch_fn"] = self.batch_fn
+        g.cfg["pre"] = self.on_read
 
-        threading.Thread(target=later, daemon=True).start()
+    def batch_fn(self, reqs, h):
+        self.pending = [r["body"] for r in reqs]
         h._send(504, {"error": {"code": "GatewayTimeout", "message": "to"}})
 
-    return batch_fn
+    def on_read(self, method, path, body, h):
+        if method == "GET" and path.endswith("/tasks"):
+            self.drain(self.per_read)
+
+    def drain(self, n=None):
+        count = len(self.pending) if n is None else n
+        for item in self.pending[:count]:
+            self.g.apply(item)
+        self.pending = self.pending[count:]
 
 
 def test_late_commit_after_504_waits_and_adopts(env):
-    global g_
     g, c, db = env
-    g_ = g
-    g.cfg["batch_fn"] = late_commit(0.02)  # 20 items land over 0.4 s
-    s, _ = run(g, c, db, waits=(0.1,) * 12)
+    LateCommit(g, per_read=6)  # all 20 are applied by the fourth read
+    s, _ = run(g, c, db, waits=FAST * 3)
     assert s.errors == 0
     assert_clean(g, 20)
 
 
 def test_late_commit_still_moving_is_left_for_the_next_sync(env):
-    global g_
     g, c, db = env
-    g_ = g
-    g.cfg["batch_fn"] = late_commit(0.05)  # lands over 1 s; the budget below is 0.15 s
-    s, engine = run(g, c, db, waits=(0.05,) * 3)
+    late = LateCommit(g, per_read=1)  # one more item per read; the budget allows 5 reads
+    s, engine = run(g, c, db, waits=FAST)
     assert s.errors > 0 and s.created < 20
     assert any("left for the next sync" in e.message for e in engine.errors)
-    time.sleep(1.2)  # the backend finishes
+    late.drain()  # the backend finishes
     g.cfg.pop("batch_fn")
+    g.cfg.pop("pre")
     s, _ = run(g, c, db)
     assert s.errors == 0  # the leftovers are adopted, not created again
     assert_clean(g, 20)
