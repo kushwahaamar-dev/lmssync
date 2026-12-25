@@ -304,3 +304,61 @@ def test_no_batch_values_that_keep_batching(env, monkeypatch, value):
     assert not batching_disabled()
     run(g, c, db)
     assert g.counts["batch"] == 1 and g.counts["post"] == 0
+
+
+def one_500_per_batch():
+    """Every batch gets a 500 on its first item, which is never applied."""
+
+    def batch_fn(reqs, h):
+        out = [
+            {
+                "id": reqs[0]["id"],
+                "status": 500,
+                "body": {"error": {"code": "InternalServerError", "message": "boom"}},
+            }
+        ]
+        out += [h.item(r) for r in reqs[1:]]
+        h._send(200, {"responses": out})
+
+    return batch_fn
+
+
+def run_with_one_500_per_batch(tmp_path, n_tasks, monkeypatch):
+    """Returns (stats, graph, settle sleeps, task-list reads) for n_tasks new assignments."""
+    waits = (1.0, 2.0, 4.0, 8.0)
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s) if s >= 1 else None)
+    g = Graph().start()
+    c = Canvas(courses=10, per_course=n_tasks // 10).start()
+    try:
+        g.tasks_page = 100_000  # one GET per list read, whatever the list size
+        g.cfg["batch_fn"] = one_500_per_batch()
+        stats, _ = run(g, c, tmp_path / "s.db", waits=waits)
+        return stats, g, sleeps, g.counts["get"]
+    finally:
+        g.stop()
+        c.stop()
+
+
+def test_unknown_items_are_settled_once_however_many_batches(tmp_path, monkeypatch):
+    results = {}
+    for n in (10, 100, 500):
+        (tmp_path / str(n)).mkdir()
+        stats, g, sleeps, reads = run_with_one_500_per_batch(tmp_path / str(n), n, monkeypatch)
+        assert stats.errors == 0 and stats.created == n
+        assert_clean(g, n)
+        results[n] = (sleeps, reads)
+
+    longest_wait = 1.0 + 2.0  # two unchanged re-reads settle the count
+    for n, (sleeps, reads) in results.items():
+        assert sum(sleeps) <= longest_wait, (n, sleeps)
+        assert reads <= 4, (n, reads)  # first read-back, then at most the settle re-reads
+    # no growth with the number of batches
+    assert results[500][0] == results[10][0]
+    assert results[500][1] <= results[10][1] + 1
+
+
+def test_many_unknown_items_stop_batching_for_the_run(tmp_path, monkeypatch):
+    _, g, _, _ = run_with_one_500_per_batch(tmp_path, 500, monkeypatch)
+    assert g.counts["batch"] <= 6 + 1  # more than 5 unknown items ends batching
+    assert g.counts["post"] >= 380 and len(g.tasks) == 500  # the rest went one by one, once each

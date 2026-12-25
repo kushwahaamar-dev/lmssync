@@ -85,6 +85,7 @@ class SyncEngine:
         retry_delay: float = 1.0,
         batch_size: int = 50,
         settle_waits: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0),
+        max_unknown_before_serial: int = 5,
     ):
         self.canvas = canvas_client
         self.outlook = outlook_client
@@ -95,6 +96,7 @@ class SyncEngine:
         self.retry_delay = retry_delay
         self.batch_size = max(1, batch_size)
         self.settle_waits = settle_waits
+        self.max_unknown_before_serial = max_unknown_before_serial
 
         self._task_list_id: Optional[str] = None
         self._errors: list[SyncError] = []
@@ -254,10 +256,15 @@ class SyncEngine:
         are adopted into the state store instead of being created again. State is
         saved after each batch in one transaction. When the outcome of an item is
         unknown (connection dropped, timeout, whole-request failure, item 5xx, no
-        reply for the item) nothing is resent blindly: the list is read back,
-        waiting and re-reading until the count stops changing, and items whose
-        outcome is still uncertain are left for the next sync. If batching
-        misbehaves the rest of the run falls back to one POST per task.
+        reply for the item) nothing is resent blindly. Such items are collected
+        across all batches and settled together once, after the last batch: one
+        wait schedule and one set of list reads however many batches had trouble.
+        Settling reads the list back, waiting and re-reading until the count
+        stops changing; items found are adopted, items not found are created
+        once, and items whose outcome is still uncertain are left for the next
+        sync. If batching misbehaves (a whole request fails, or more than
+        max_unknown_before_serial items had an unknown outcome) the rest of the
+        run falls back to one POST per task.
 
         Returns the keys created here and the keys that failed for good; the main
         loop counts them and skips them.
@@ -298,6 +305,7 @@ class SyncEngine:
             return created, failed  # not worth a batch; the main loop creates a lone task
 
         size = getattr(self.outlook, "BATCH_LIMIT", 20)
+        unknown: list[Assignment] = []
         for start in range(0, len(new_assignments), size):
             chunk = new_assignments[start : start + size]
             tasks = [self._build_task(a) for a in chunk]
@@ -315,7 +323,6 @@ class SyncEngine:
                 whole_request_failed = True
 
             new_states: list[SyncState] = []
-            unknown: list[Assignment] = []
             for assignment, outcome in zip(chunk, outcomes, strict=True):
                 if isinstance(outcome, OutlookTask):
                     new_states.append(self._new_state(assignment, str(outcome.id)))
@@ -329,11 +336,18 @@ class SyncEngine:
             # Save what the response confirmed before anything else can go wrong.
             created.update(self._save_states(new_states, states_by_key))
 
-            if unknown:
-                created.update(self._settle_unknown(unknown, states_by_key, failed))
             if whole_request_failed:
                 logger.warning("Batch request failed; creating the remaining tasks one by one")
                 break
+            if len(unknown) > self.max_unknown_before_serial:
+                logger.warning(
+                    f"{len(unknown)} tasks with an unknown outcome; "
+                    "creating the remaining tasks one by one"
+                )
+                break
+
+        if unknown:
+            created.update(self._settle_unknown(unknown, states_by_key, failed))
         return created, failed
 
     def _settle_unknown(
