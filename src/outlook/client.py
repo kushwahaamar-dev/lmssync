@@ -167,8 +167,13 @@ class OutlookClient:
             raise GraphAPIError(error_msg) from e
 
     def get_task_lists(self) -> list[TaskList]:
-        response = self._make_request("GET", self.TASK_LISTS_ENDPOINT)
-        return [TaskList.from_api_response(item) for item in response.get("value", [])]
+        task_lists: list[TaskList] = []
+        next_link: Optional[str] = self.TASK_LISTS_ENDPOINT
+        while next_link:
+            response = self._make_request("GET", next_link)
+            task_lists.extend(TaskList.from_api_response(item) for item in response.get("value", []))
+            next_link = response.get("@odata.nextLink")
+        return task_lists
 
     def create_task_list(self, name: str) -> TaskList:
         logger.info(f"Creating task list: {name}")
