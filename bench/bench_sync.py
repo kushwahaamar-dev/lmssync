@@ -48,8 +48,13 @@ def _serve(handler: type) -> tuple[_Server, int]:
 
 
 class CanvasStub:
-    def __init__(self, courses: int = 8, per_course: int = 25, latency: float = 0.15):
+    def __init__(self, courses: int = 8, per_course: int = 25, latency: float = 0.15,
+                 throttle_first: int = 0, throttle_forever: bool = False):
         stub = self
+        self.throttle_left = throttle_first
+        self.throttle_forever = throttle_forever
+        self.throttled = 0
+        self._lock = threading.Lock()
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *a: object) -> None:
@@ -57,6 +62,19 @@ class CanvasStub:
 
             def do_GET(self) -> None:
                 time.sleep(stub.latency)
+                with stub._lock:
+                    throttle = (stub.throttle_forever or stub.throttle_left > 0) and "/assignments" in self.path
+                    if throttle:
+                        stub.throttle_left -= 1
+                        stub.throttled += 1
+                if throttle:
+                    raw = b'{"errors": [{"message": "403 Forbidden (Rate Limit Exceeded)"}]}'
+                    self.send_response(403)
+                    self.send_header("X-Rate-Limit-Remaining", "-0.5")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 if self.path.startswith("/api/v1/courses/"):
                     cid = int(self.path.split("/")[4])
                     body = [
@@ -108,6 +126,7 @@ class GraphStub:
         omit_retry_after: bool = False,
         fail_batches: list[int] | None = None,
         batch_unsupported: bool = False,
+        bad_gateway_after_apply: bool = False,
     ):
         self.latency, self.model = latency, model
         self.item_429_every = item_429_every
@@ -117,6 +136,7 @@ class GraphStub:
         self.omit_retry_after = omit_retry_after
         self.fail_batches = list(fail_batches or [])
         self.batch_unsupported = batch_unsupported
+        self.bad_gateway_after_apply = bad_gateway_after_apply
         self.batch_sizes: list[int] = []
         self.tasks: dict[str, dict] = {}
         self.requests = 0
@@ -211,6 +231,8 @@ class GraphStub:
                     return self._send(scripted, {"error": {"code": "scripted", "message": "x"}}, headers)
                 if stub.batch_unsupported or len(items) > 20 or len(set(ids)) != len(ids):
                     return self._send(400, {"error": {"code": "BadRequest", "message": "bad batch"}})
+                bad_gateway = stub.bad_gateway_after_apply
+                stub.bad_gateway_after_apply = False
                 # Graph hands Outlook at most four unordered items at a time.
                 rounds = math.ceil(len(items) / MAILBOX_CONCURRENCY)
                 time.sleep(stub.latency + 0.05 * rounds if stub.model == "rtt" else 0.2 * rounds)
@@ -253,6 +275,8 @@ class GraphStub:
                     self.close_connection = True
                     self.connection.shutdown(2)
                     return
+                if bad_gateway:  # the creates were applied, but the caller never learns it
+                    return self._send(502, {"error": {"code": "BadGateway", "message": "x"}})
                 responses.reverse()  # responses may come back in any order
                 self._send(200, {"responses": responses})
 

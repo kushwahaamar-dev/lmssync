@@ -1,6 +1,6 @@
 """Diff-based sync engine module."""
 
+from .diff import ChangeType, DiffResult
 from .engine import SyncEngine
-from .diff import DiffResult, ChangeType
 
 __all__ = ["SyncEngine", "DiffResult", "ChangeType"]

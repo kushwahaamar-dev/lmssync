@@ -1,6 +1,7 @@
 """Canvas LMS API client: authentication, pagination, retries, and rate-limit handling."""
 
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Iterator, Optional
@@ -179,15 +180,21 @@ class CanvasClient:
         all_assignments = []
         workers = min(self.MAX_FETCH_WORKERS, len(courses))
         if workers > 1:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [pool.submit(self.get_assignments, course) for course in courses]
+            failed = threading.Event()
+
+            def fetch(course: Course) -> list[Assignment]:
+                if failed.is_set():  # another course already failed; don't start new work
+                    return []
                 try:
-                    for future in futures:
-                        all_assignments.extend(future.result())
+                    return self.get_assignments(course)
                 except BaseException:
-                    for future in futures:
-                        future.cancel()
+                    failed.set()
                     raise
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(fetch, course) for course in courses]
+                for future in futures:
+                    all_assignments.extend(future.result())
         else:
             for course in courses:
                 all_assignments.extend(self.get_assignments(course))

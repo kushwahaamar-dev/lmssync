@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -356,3 +357,53 @@ def test_item_headers_are_case_insensitive_and_content_type_is_sent(tmp_path):
     outlook = make_outlook(graph)
     assert len(outlook.create_tasks_batch("L", [OutlookTask(title="a"), OutlookTask(title="b")])) == 2
     assert all(isinstance(r, OutlookTask) for r in outlook.create_tasks_batch("L", [OutlookTask(title="c")]))
+
+
+def test_502_after_the_batch_was_applied_creates_no_duplicates(canvas, tmp_path):
+    graph = GraphStub(latency=0, bad_gateway_after_apply=True)
+    stats, _ = run_sync(canvas, graph, tmp_path / "s.db")
+    assert stats.errors == 0 and stats.created == 48
+    assert len(graph.tasks) == 48 and titles_unique(graph)
+
+
+def test_batch_session_has_no_transport_retries():
+    outlook = make_outlook(GraphStub(latency=0))
+    adapter = outlook._batch_session.get_adapter("https://graph.microsoft.com")
+    assert adapter.max_retries.total == 0 or adapter.max_retries.total is False
+
+
+# --- Canvas rate limit with the thread pool ---------------------------------------
+
+
+def test_parallel_fetch_recovers_from_rate_limit_mid_fetch(monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s) if s >= 1 else None)
+    stub = CanvasStub(courses=8, per_course=5, latency=0.0, throttle_first=6)
+    with CanvasClient(stub.url, "tok") as c:
+        ids = [a.id for a in c.get_all_assignments()]
+    assert stub.throttled == 6 and sleeps and set(sleeps) == {10}
+    assert ids == [cid * 1000 + i for cid in range(1, 9) for i in range(5)]  # no page lost
+
+
+def test_parallel_fetch_gives_up_after_bounded_retries(monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s) if s >= 1 else None)
+    stub = CanvasStub(courses=8, per_course=5, latency=0.0, throttle_forever=True)
+    with CanvasClient(stub.url, "tok", max_retries=2) as c, pytest.raises(CanvasAPIError):
+        c.get_all_assignments()
+    assert len(sleeps) <= 4 * 2  # only the four in-flight courses back off; queued ones never start
+
+
+def test_plain_403_is_not_retried(monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s) if s >= 1 else None)
+    stub = CanvasStub(courses=2, per_course=1, latency=0.0)
+    with CanvasClient(stub.url, "tok") as c:
+        c._session.get = lambda *a, **k: types.SimpleNamespace(
+            status_code=403, headers={}, json=lambda: {},
+            raise_for_status=lambda: (_ for _ in ()).throw(
+                __import__("requests").exceptions.HTTPError("403")),
+        )
+        with pytest.raises(CanvasAPIError):
+            c.get_all_assignments()
+    assert not sleeps
